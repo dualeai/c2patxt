@@ -9,9 +9,11 @@ against signed text. Attack cases assert the exact status code, not merely ``INV
 
 from __future__ import annotations
 
+import codecs
 import dataclasses
 import datetime
 import hashlib
+import io
 import unicodedata
 import uuid
 from collections.abc import Callable
@@ -381,6 +383,90 @@ def test_verification_survives_unicode(text: str, signer: Signer) -> None:
     real work, and ZWJ sequences put format characters in the visible text.
     """
     assert verify(mark(text, signer)).state is Provenance.VALID
+
+
+def test_text_mode_newline_translation_invalidates_a_crlf_document(signer: Signer) -> None:
+    """Why the README tells a reader to decode bytes rather than read in text mode.
+
+    Universal-newline decoding turns each CRLF into LF. The text before the mark gets
+    shorter, so the byte range the manifest records no longer names the mark. Decoding
+    the same bytes directly keeps the document intact.
+    """
+    data = mark("line one\r\nline two\r\n", signer).encode("utf-8")
+    assert verify(data.decode("utf-8")).state is Provenance.VALID
+
+    translated = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
+    assert "\r" not in translated, "text mode kept the CRLFs, so this no longer tests the README's advice"
+    verdict = verify(translated)
+    assert verdict.state is Provenance.INVALID
+    assert StatusCode.DATA_HASH_MALFORMED in verdict.codes()
+
+
+def _byte_order_mark_in_front(marked: str) -> str:
+    return "﻿" + marked
+
+
+def _lf_to_crlf(marked: str) -> str:
+    return marked.replace("\n", "\r\n")
+
+
+def _newline_after_the_mark(marked: str) -> str:
+    return marked + "\n"
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        (_byte_order_mark_in_front, StatusCode.DATA_HASH_MALFORMED),
+        (_lf_to_crlf, StatusCode.DATA_HASH_MALFORMED),
+        (_newline_after_the_mark, StatusCode.DATA_HASH_MISMATCH),
+    ],
+    ids=["byte-order-mark-in-front", "lf-to-crlf", "newline-after-the-mark"],
+)
+def test_a_change_made_on_save_invalidates_the_mark(
+    change: Callable[[str], str],
+    code: StatusCode,
+    signer: Signer,
+) -> None:
+    """Why the README says to store and send ``marked`` exactly as ``embed`` returned it.
+
+    Each change is one an editor or a transport makes without being asked. The first
+    two lengthen the text before the mark, so the signed byte range no longer names
+    it; the third leaves the mark in place and adds a byte the hash covers.
+    """
+    marked = mark("line one\nline two", signer)
+    assert verify(marked).state is Provenance.VALID
+
+    changed = change(marked)
+    assert changed != marked, "the change did nothing, so this no longer tests the README's advice"
+    verdict = verify(changed)
+    assert verdict.state is Provenance.INVALID
+    assert code in verdict.codes()
+
+
+def test_decoding_with_utf_8_sig_drops_a_saved_byte_order_mark(signer: Signer) -> None:
+    """Why the README decodes a received file with ``"utf-8-sig"``.
+
+    Some editors write a UTF-8 byte-order mark when they save. Decoded as plain UTF-8
+    it becomes a U+FEFF in front of the text, which moves the mark off its signed byte
+    range; ``"utf-8-sig"`` removes it before ``verify`` sees the text.
+
+    The README also states the cost: when the signed text itself starts with U+FEFF,
+    ``"utf-8-sig"`` removes that character too, and the mark no longer verifies.
+    """
+    data = codecs.BOM_UTF8 + mark("line one\nline two", signer).encode("utf-8")
+
+    kept = verify(data.decode("utf-8"))
+    assert kept.state is Provenance.INVALID
+    assert StatusCode.DATA_HASH_MALFORMED in kept.codes()
+
+    assert verify(data.decode("utf-8-sig")).state is Provenance.VALID
+
+    signed_with_a_leading_feff = mark("﻿line one", signer).encode("utf-8")
+    assert verify(signed_with_a_leading_feff.decode("utf-8")).state is Provenance.VALID
+    dropped = verify(signed_with_a_leading_feff.decode("utf-8-sig"))
+    assert dropped.state is Provenance.INVALID
+    assert StatusCode.DATA_HASH_MALFORMED in dropped.codes()
 
 
 # --------------------------------------------------------------------------------

@@ -92,6 +92,24 @@ def test_decomposing_the_stored_text_invalidates_this_mark(form: Form, signer: S
     assert StatusCode.DATA_HASH_MALFORMED in verdict.codes()
 
 
+@pytest.mark.parametrize("form", ["NFKC", "NFKD"])
+@pytest.mark.parametrize("text", ["ﬁne", "ﬁne café"])
+def test_replacing_a_ligature_invalidates_the_mark(form: Form, text: str, signer: Signer) -> None:
+    """Holds the README: NFKC and NFKD keep the mark but replace ``ﬁ``, so the result is INVALID.
+
+    No status code is asserted. Which one fires depends on whether the text before the
+    mark changes length: NFKC of "ﬁne" shortens it (``assertion.dataHash.malformed``),
+    while NFKD of "ﬁne café" shortens ``ﬁ`` and lengthens ``é`` by one byte each, so the
+    range still names the mark and the digest differs (``assertion.dataHash.mismatch``).
+    """
+    marked = embed(text, signer, DISCLOSURE)
+    assert verify(marked).state is Provenance.VALID
+    converted = unicodedata.normalize(form, marked)
+    assert unicodedata.normalize("NFC", converted) != marked, "the conversion left the NFC form as it was"
+    assert locate(converted) is not None
+    assert verify(converted).state is Provenance.INVALID
+
+
 def test_suffix_placement_makes_the_orderings_identical(signer: Signer) -> None:
     """THE reason embed() always appends.
 

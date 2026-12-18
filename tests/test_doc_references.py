@@ -14,6 +14,7 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 VECTORS = ROOT / "tests" / "vectors"
+README = ROOT / "README.md"
 
 #: Files named in the vector documentation that belong to somebody else. Unicode's
 #: NormalizationTest.txt is the format our own vector file is modelled on.
@@ -52,6 +53,18 @@ _REPO_PATH = re.compile(
 _LOCAL_FILE = re.compile(r"`([A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:cbor|edn|json|pem|txt))`")
 _LOCAL_GLOB = re.compile(r"`([A-Za-z0-9_][A-Za-z0-9_-]*\*[A-Za-z0-9_.-]*)`")
 
+#: A link from README.md into this repository, as an absolute URL, with its optional
+#: ``#anchor``. README.md is also the PyPI long description, where a relative link has
+#: no base to resolve against.
+_REPOSITORY_URL = re.compile(r"\]\(https://github\.com/dualeai/c2patxt/blob/main/([^)#\s]+)(?:#([^)\s]+))?\)")
+
+#: ``[text](#anchor)``: a link to a heading on the same page.
+_PAGE_ANCHOR = re.compile(r"\]\(#([^)\s]+)\)")
+
+#: Fenced code, removed before headings are read: a shell comment is not a heading.
+_FENCE = re.compile(r"^```.*?^```", re.S | re.M)
+_HEADING = re.compile(r"^#{1,6} +(.+?) *$", re.M)
+
 
 def _document_ids() -> list[str]:
     return [str(path.relative_to(ROOT)) for path in DOCUMENTS]
@@ -62,6 +75,16 @@ def _resolve_path(document: pathlib.Path, name: str) -> pathlib.Path | None:
         if candidate.exists():
             return candidate
     return None
+
+
+def _heading_anchors(document: pathlib.Path) -> set[str]:
+    """The anchors GitHub derives from a document's headings.
+
+    Lowercase, drop every character that is not a letter, digit, space, hyphen or
+    underscore, then turn each space into a hyphen.
+    """
+    text = _FENCE.sub("", document.read_text("utf-8"))
+    return {re.sub(r"[^\w\- ]", "", heading.lower()).replace(" ", "-") for heading in _HEADING.findall(text)}
 
 
 def _has_top_level_symbol(path: pathlib.Path, symbol: str) -> bool:
@@ -102,3 +125,29 @@ def test_every_backticked_repository_path_exists(document: pathlib.Path) -> None
         ]
         missing += [pattern for pattern in _LOCAL_GLOB.findall(text) if not any(document.parent.glob(pattern))]
     assert not missing, f"{document.relative_to(ROOT)} names missing paths: {sorted(set(missing))}"
+
+
+def test_the_readme_has_no_relative_links() -> None:
+    """README.md is also the PyPI page, where a relative link leads nowhere."""
+    assert _RELATIVE_LINK.findall(README.read_text("utf-8")) == []
+
+
+def test_every_readme_link_into_the_repository_resolves() -> None:
+    """An absolute repository URL names a file in this checkout, and its anchor a heading.
+
+    A link to a heading on the README itself must name one of its headings too.
+    """
+    text = README.read_text("utf-8")
+    links = _REPOSITORY_URL.findall(text)
+    assert links, "no repository links found; the URL pattern has drifted from the file"
+
+    broken: list[str] = []
+    for name, anchor in links:
+        target = ROOT / name
+        if not target.is_file():
+            broken.append(name)
+        elif anchor and anchor not in _heading_anchors(target):
+            broken.append(f"{name}#{anchor}")
+    own = _heading_anchors(README)
+    broken += [f"#{anchor}" for anchor in _PAGE_ANCHOR.findall(text) if anchor not in own]
+    assert not broken, f"README.md links to missing files or headings: {broken}"

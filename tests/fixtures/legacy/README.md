@@ -1,11 +1,21 @@
 # Legacy producer fixture
 
-`v0.1.2-manifest-store.b64` is the manifest store emitted by release tag `v0.1.2`
-at commit `7a87f2ffc7004800647858708470c9767dd4091e`. It is not an external
-interoperability vector. It holds one reader contract: producer changes must not make
-text marked by an older c2patxt release unreadable.
+`v0.1.2-manifest-store.b64` holds, in base64, the manifest store that c2patxt emitted
+at release tag `v0.1.2` (commit `7a87f2ffc7004800647858708470c9767dd4091e`). A manifest
+store is the container that holds the manifest; a mark carries it after its header, and
+`extract` returns it as a `ManifestStore`. The fixture checks c2patxt against its own
+earlier output, not against other implementations.
 
-The fixture was generated from public `embed()` with:
+`tests/test_vector_file.py::test_the_previous_major_wire_still_verifies` uses it to
+check one rule: text marked by c2patxt v0.1.2 keeps verifying as `VALID`. The test
+rebuilds the mark from the store with the A.8 byte-to-selector formula written out in
+the test file, checks the SHA-256 of the whole UTF-8 document, and never calls today's
+`embed`. Verified at 2026-06-01T12:00Z, the document must be `VALID` with
+`signingCredential.untrusted`.
+
+## How it was made
+
+In a detached worktree at the tag, we passed these inputs to the public `embed()`:
 
 - text `Hello world.`;
 - Ed25519 private bytes `00 01 ... 1f` and the deterministic certificate from that
@@ -15,9 +25,7 @@ The fixture was generated from public `embed()` with:
 - UTC time `2026-06-01T12:00:00Z`;
 - that tag's `tests.conftest.DISCLOSURE`.
 
-Recreate it from a detached worktree at the tag, extract `store.raw` from the public
-`embed()` result, and encode it with `base64.b64encode`. The compatibility test rebuilds
-the carrier with its literal A.8 formula and pins the SHA-256 of the complete historical
-UTF-8 document. It never calls the current wrapper producer. Do not regenerate either
-value with the current producer: that would erase the old input shape the test exists
-to read.
+We passed the result to `extract()` and encoded the returned store's `raw` bytes with
+`base64.encodebytes`, which wraps lines at 76 characters. Regenerate the file and the
+test's digest only from the tag: today's `embed` writes different bytes, and the test
+exists to read the old ones.

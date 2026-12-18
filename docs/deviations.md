@@ -330,6 +330,15 @@ Each needs a sentence rather than a section.
   [CPython #149080](https://github.com/python/cpython/pull/149080). Removing it is
   planned only after the package's Python floor excludes every unfixed patch release.
 
+The four bounds, all exported from `c2patxt`:
+
+| Limit | Value | What it stops |
+| --- | --- | --- |
+| `MAX_MANIFEST_LENGTH` | 2 MiB | Accepting or emitting a larger manifest |
+| `MAX_SELECTOR_RUN` | 2 MiB + 13 (the A.8 header) | Decoding an unbounded run of variation selectors |
+| `MAX_CBOR_DEPTH` | 32 | Deep nesting in CBOR, the binary encoding inside the manifest |
+| `MAX_NONSTARTERS` | 30 | Reordering an unbounded run of combining characters, such as accents, during NFC conversion |
+
 ---
 
 ## Filing these upstream
