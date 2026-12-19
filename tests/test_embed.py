@@ -547,14 +547,15 @@ def test_a_seconds_resolution_utc_offset_is_refused(signer: Signer) -> None:
 
 
 def test_one_signer_marks_correctly_from_many_threads(signer: Signer) -> None:
-    """README publishes "Safe to share", and nothing held it.
+    """Holds the README's Thread safety row: one ``Signer`` can mark, and ``verify`` run, on 8 threads.
 
-    The claim is specific: every public type is a frozen dataclass, the digest cache is
-    per-call, there is no module-level mutable state, and ``Ed25519PrivateKey.sign`` is
-    safe to call concurrently. Each of those is a reason to believe the conclusion; none
-    of them IS the conclusion. This shares one ``Signer`` across threads, marks distinct
-    documents, and verifies each result -- so torn state shows up as a bad verdict or a
-    raised exception rather than as a passing test about immutability.
+    There are specific reasons to expect it: every public type is a frozen dataclass,
+    the digest cache is per-call, there is no module-level mutable state, and
+    ``Ed25519PrivateKey.sign`` is safe to call concurrently. Each of those is a reason
+    to believe the conclusion; none of them IS the conclusion. This shares one
+    ``Signer`` across 8 threads, marks 32 distinct documents, and verifies each result
+    -- so torn state shows up as a bad verdict or a raised exception rather than as a
+    passing test about immutability.
     """
     texts = [f"Document number {n}." for n in range(32)]
 

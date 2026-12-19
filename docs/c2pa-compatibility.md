@@ -23,22 +23,36 @@ that one says *how we read it where it was unclear*.
 ## Why this exists: EU AI Act Article 50(2)
 
 Article 50(2) obliges providers of AI systems generating synthetic text to mark it in a
-machine-readable form and make it detectable as artificially generated. The Commission's
-Guidelines on Article 50 (C(2026) 5054 final, para 76) say a provider "must rely on
-publicly-available industry standard detection solutions that allow any third party to
-implement detection". The Commission adopted the Guidelines on 20 July 2026. This
-package implements the published C2PA 2.4 Annex A.8 specification; whether that choice
-satisfies the Guidelines in a deployment is outside this implementation claim.
+machine-readable form and make it detectable as artificially generated. Their technical
+solutions must be effective, interoperable, robust and reliable "as far as this is
+technically feasible". The Commission's Guidelines on Article 50 (C(2026) 7702 final,
+para 76) say a provider "must rely on publicly-available industry standard detection
+solutions that allow any third party to implement detection", and go on: "Where such
+standards are not available … the provider may rely on its own detection solution or
+on a third party or shared detection solution, so long as those solutions ensure
+interoperability with the detection solutions used by other providers". The Commission
+adopted the Guidelines on 20 July 2026 (C(2026) 5054 final) and published the current
+text on 5 November 2026; the quotes are from that text. c2patxt implements the
+published C2PA 2.4 Annex A.8 specification.
 
-**The Guidelines do not bind.** They give practical guidance under Article 96. No
+**The Guidelines do not bind.** They give practical guidance under Article 96;
+following them, or using C2PA or c2patxt, does not by itself show compliance. No
 standard is mandated: the Code of Practice on Transparency of AI-generated Content
 (10 June 2026) names none, and mentions neither C2PA nor Content Credentials.
 
-What that leaves undecided is most of it. Whether a given deployment satisfies Article
-50(2) depends on the system, the exemptions in the Article's own text, and advice this
-package cannot give. Marking is one obligation among several in Article 50, and nothing
-here speaks to the others. The claim in this document is narrow on purpose: it says what
-of A.8 is implemented and what is excluded, and nothing about anyone's compliance.
+Article 50(2) does not apply in three cases: to the extent that a system performs an
+assistive function for standard editing; to the extent that it does not substantially
+alter the input or its meaning; and where authorized by law to detect, prevent,
+investigate or prosecute criminal offences. The obligation applies from 2 August 2026
+(Reg. (EU) 2024/1689, Art. 113). Systems placed on the market before that date had
+until 2 December 2026 (Art. 111(4), as added by Reg. (EU) 2026/1744): a later deadline,
+not an exemption.
+
+Whether a given deployment satisfies Article 50(2) depends on the system, the
+exemptions above, and legal advice, which c2patxt does not give. Marking is one
+obligation among several in Article 50, and nothing here speaks to the others. The
+claim in this document is narrow on purpose: it says which parts of A.8 c2patxt
+implements and which it leaves out, and nothing about anyone's compliance.
 
 ## Why the claim cites a build hash and not just "2.4"
 
@@ -297,10 +311,10 @@ an overclaim.
 ## Trust is not bundled
 
 We ship **zero trust anchors**, and `verify()` therefore returns `VALID`, not
-`TRUSTED`, for a correct self-signed mark. That is the specification's own model —
-14.3.5 defines a *Valid* manifest without requiring `signingCredential.trusted`, and
-14.3.6 adds trust separately — not a limitation we are apologising for. Supply your
-own anchors and a `TrustEvaluator` to reach `TRUSTED`.
+`TRUSTED`, for a correct mark made with a self-signed certificate. That is the
+specification's own model: 14.3.5 defines a *Valid* manifest without requiring
+`signingCredential.trusted`, and 14.3.6 adds trust separately. Supply your own anchors
+and a `TrustEvaluator` to reach `TRUSTED`.
 
 ## Specification-update and wire-version policy
 
