@@ -80,10 +80,10 @@ requires = ["setuptools>=78.1.1"] # Pinned for CVE-2025-47273
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
-# Only resolve packages published at least this long ago. Mitigates typosquatting and
-# malicious-release attacks (see the March 2026 litellm/TeamPCP campaign). A FIXED
-# timestamp rather than a rolling window, so resolution is reproducible across days.
-exclude-newer = "2026-08-05T00:00:00Z"
+# Only resolve packages published at least 7 days ago, as Dependabot's cooldown does.
+# Mitigates typosquatting and malicious-release attacks (see the March 2026
+# litellm/TeamPCP campaign).
+exclude-newer = "7 days"
 
 [tool.setuptools.packages.find]
 where = ["src"]
