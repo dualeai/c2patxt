@@ -11,7 +11,7 @@ import pytest
 
 from c2patxt import Provenance, _cbor, _jumbf, verify
 from c2patxt._extract import _reparse, extract, parse_manifest_store
-from c2patxt._jumbf import parse_superbox
+from c2patxt._jumbf import DescriptionBox, JumbfBox, parse_superbox
 from c2patxt._selectors import build_wrapper
 from c2patxt.exceptions import C2paTextError, MarkCorruptError
 from c2patxt.manifest import (
@@ -20,7 +20,10 @@ from c2patxt.manifest import (
     LABEL_ASSERTION_STORE,
     LABEL_CLAIM,
     LABEL_CLAIM_SIGNATURE,
+    UUID_CLAIM,
+    UUID_CLAIM_SIGNATURE,
     UUID_MANIFEST,
+    UUID_MANIFEST_STORE,
     build_manifest_store,
     content_type_uuid,
 )
@@ -150,13 +153,14 @@ def test_unmarked_text_returns_none_and_never_raises() -> None:
     a bare except, and a bare except is how real corruption gets swallowed."""
     assert extract("Just ordinary prose.") is None
     assert extract("") is None
-    assert extract("﻿") is None
+    assert extract("\ufeff") is None
 
 
 def test_extraction_does_not_depend_on_position_in_the_text() -> None:
     for prefix in ("", "a", "café ", "漢字 ", "x" * 1000):
         manifest = extract(_marked(prefix))
         assert manifest is not None, f"failed for prefix {prefix[:10]!r}"
+        assert manifest.raw == _store()
 
 
 def test_the_raw_bytes_are_preserved_for_re_verification() -> None:
@@ -225,58 +229,42 @@ def test_the_error_is_catchable_as_the_package_root() -> None:
 
 def test_a_store_without_a_claim_is_rejected() -> None:
     """15.6: a manifest with no claim box cannot be validated."""
-    from c2patxt._jumbf import DescriptionBox, JumbfBox, serialize_superbox
-    from c2patxt.manifest import UUID_MANIFEST, UUID_MANIFEST_STORE
-
     manifest = JumbfBox(
         description=DescriptionBox(uuid=UUID_MANIFEST, label="urn:uuid:x"),
         content=((b"cbor", b"\x01"),),
     )
     store = JumbfBox(
         description=DescriptionBox(uuid=UUID_MANIFEST_STORE, label="c2pa"),
-        content=((b"jumb", serialize_superbox(manifest)[8:]),),
+        content=((b"jumb", _jumbf.serialize_superbox(manifest)[8:]),),
     )
     with pytest.raises(MarkCorruptError, match=r"no c2pa\.claim\.v2 box"):
-        parse_manifest_store(serialize_superbox(store))
+        parse_manifest_store(_jumbf.serialize_superbox(store))
 
 
 def test_a_store_with_no_manifest_is_rejected() -> None:
-    from c2patxt._jumbf import DescriptionBox, JumbfBox, serialize_superbox
-    from c2patxt.manifest import UUID_MANIFEST_STORE
-
     store = JumbfBox(
         description=DescriptionBox(uuid=UUID_MANIFEST_STORE, label="c2pa"),
         content=((b"cbor", b"\x01"),),
     )
     with pytest.raises(MarkCorruptError, match="no manifest"):
-        parse_manifest_store(serialize_superbox(store))
+        parse_manifest_store(_jumbf.serialize_superbox(store))
 
 
 def _store_with(*, claim: bytes | None, signature: bytes | None, extra: bytes | None = None) -> bytes:
     """Build a manifest with individual boxes present or absent, for the error paths."""
-    from c2patxt._jumbf import DescriptionBox, JumbfBox, serialize_superbox
-    from c2patxt.manifest import (
-        LABEL_CLAIM,
-        LABEL_CLAIM_SIGNATURE,
-        UUID_CLAIM,
-        UUID_CLAIM_SIGNATURE,
-        UUID_MANIFEST,
-        UUID_MANIFEST_STORE,
-    )
-
     parts: list[tuple[bytes, bytes]] = []
     if claim is not None:
         box = JumbfBox(
             description=DescriptionBox(uuid=UUID_CLAIM, label=LABEL_CLAIM),
             content=((b"cbor", claim) if extra is None else (b"json", extra),),
         )
-        parts.append((b"jumb", serialize_superbox(box)[8:]))
+        parts.append((b"jumb", _jumbf.serialize_superbox(box)[8:]))
     if signature is not None:
         box = JumbfBox(
             description=DescriptionBox(uuid=UUID_CLAIM_SIGNATURE, label=LABEL_CLAIM_SIGNATURE),
             content=((b"cbor", signature),),
         )
-        parts.append((b"jumb", serialize_superbox(box)[8:]))
+        parts.append((b"jumb", _jumbf.serialize_superbox(box)[8:]))
     if not parts:
         parts.append((b"cbor", b"\x01"))
 
@@ -286,9 +274,9 @@ def _store_with(*, claim: bytes | None, signature: bytes | None, extra: bytes | 
     )
     store = JumbfBox(
         description=DescriptionBox(uuid=UUID_MANIFEST_STORE, label="c2pa"),
-        content=((b"jumb", serialize_superbox(manifest)[8:]),),
+        content=((b"jumb", _jumbf.serialize_superbox(manifest)[8:]),),
     )
-    return serialize_superbox(store)
+    return _jumbf.serialize_superbox(store)
 
 
 def test_a_claim_box_without_cbor_content_is_rejected() -> None:
@@ -298,24 +286,18 @@ def test_a_claim_box_without_cbor_content_is_rejected() -> None:
 
 
 def test_a_manifest_without_a_signature_box_is_rejected() -> None:
-    from c2patxt import _cbor
-
     with pytest.raises(MarkCorruptError, match=r"no c2pa\.signature box"):
         parse_manifest_store(_store_with(claim=_cbor.dumps({"a": 1}), signature=None))
 
 
 def test_a_claim_that_is_not_a_map_is_rejected() -> None:
     """10.2.1 defines the claim as a CBOR map; an array is not a claim."""
-    from c2patxt import _cbor
-
     with pytest.raises(MarkCorruptError, match="not a CBOR map"):
         parse_manifest_store(_store_with(claim=_cbor.dumps([1, 2, 3]), signature=b"\xaa" * 64))
 
 
 def test_non_superbox_children_are_skipped_when_collecting_labels() -> None:
     """A manifest may carry plain content boxes alongside nested superboxes."""
-    from c2patxt import _cbor
-
     manifest = extract("x" + build_wrapper(_store_with(claim=_cbor.dumps({"a": 1}), signature=b"\xbb" * 64)))
     assert manifest is not None
     assert manifest.signature == b"\xbb" * 64
@@ -328,12 +310,6 @@ def test_the_last_manifest_in_the_store_is_the_active_one() -> None:
 
     Two manifests use distinct labels; the last one must be returned.
     """
-    import dataclasses
-
-    from c2patxt import _jumbf
-    from c2patxt._extract import _reparse, parse_manifest_store
-    from c2patxt._jumbf import JumbfBox, parse_superbox
-
     raw = _store()
     store, _ = parse_superbox(raw)
     first_payload = store.content[0][1]
@@ -374,21 +350,12 @@ def test_the_parse_reports_the_code_the_clause_names(signer: Signer, damage: str
     15.11.3.3: "Locate the claim, as described in Locating and Validating the Claim. If
     unable to, reject claim with a `claim.missing` failure code."
 
-    These inputs carry intact selector wrappers around invalid manifest content, so
-    they use the claim- or assertion-specific code rather than the corrupted-wrapper
-    code.
+    The selector wrappers are intact, so the code is the claim's or the assertion's,
+    not the corrupted-wrapper code.
 
-    ``claim-box-no-content`` is the case a presence check alone would miss: the
-    ``c2pa.claim`` box is right there, correctly labelled, and holds a ``json`` content
-    box where the claim's CBOR should be. The claim still cannot be located, which is
-    what 15.11.1 keys on. It carries SOMETHING because JUMBF requires a superbox to
-    hold at least one content box, so a genuinely empty box cannot be built at all.
+    ``claim-box-no-content`` is the case a presence check alone would miss: the claim
+    box is there, correctly labelled, and holds ``json`` where the CBOR should be.
     """
-    from c2patxt import _jumbf
-    from c2patxt._extract import _reparse, parse_manifest_store
-    from c2patxt._jumbf import JumbfBox, parse_superbox
-    from c2patxt.manifest import LABEL_ASSERTION_STORE, LABEL_CLAIM
-
     original = extract(mark("Hello world.", signer))
     assert original is not None
     store, _ = parse_superbox(original.raw)
@@ -431,29 +398,15 @@ def test_the_parse_reports_the_code_the_clause_names(signer: Signer, damage: str
     assert caught.value.code is expected
 
 
-@pytest.mark.parametrize(
-    ("type_uuid", "tag"),
-    [(UUID_MANIFEST, b"c2ma"), (_LEGACY_MANIFEST_UUID, b"c2md")],
-    ids=["c2ma", "c2md"],
-)
-def test_a_standard_manifest_is_accepted_under_either_type_uuid(
-    signer: Signer,
-    type_uuid: bytes,
-    tag: bytes,
-) -> None:
+@pytest.mark.parametrize("type_uuid", [UUID_MANIFEST, _LEGACY_MANIFEST_UUID], ids=["c2ma", "c2md"])
+def test_a_standard_manifest_is_accepted_under_either_type_uuid(signer: Signer, type_uuid: bytes) -> None:
     """C2PA 11.2.2: "Manifest Consumers **shall** also accept standard C2PA Manifests
     specified with JUMBF type UUID 63326D64-0011-0010-8000-00AA00389B71 (`c2md`), but
     claim generators shall not create manifests with this JUMBF type UUID."
 
-    A `shall` on the CONSUMER and a prohibition on the PRODUCER, which is why the two
-    halves are asserted separately: we accept both on read and continue to emit `c2ma`.
-    Rejecting a `c2md` manifest would make us the implementation that breaks on valid
-    input.
+    A `shall` on the CONSUMER and a prohibition on the PRODUCER, so the two halves are
+    asserted separately: we accept both on read and emit `c2ma`.
     """
-    from c2patxt import _jumbf
-    from c2patxt._extract import _reparse
-    from c2patxt._jumbf import DescriptionBox, JumbfBox, parse_superbox
-
     original = extract(mark("Hello world.", signer))
     assert original is not None
 
@@ -547,8 +500,6 @@ def test_an_unknown_manifest_type_cannot_shadow_a_known_manifest_label(signer: S
 @pytest.mark.parametrize("tag", [b"c2cm", b"c2um"], ids=["compressed", "update"])
 def test_an_unsupported_last_c2pa_manifest_never_falls_back_to_an_older_one(signer: Signer, tag: bytes) -> None:
     """15.5.1 selects the last C2PA Manifest before its supported type is checked."""
-    from c2patxt._jumbf import DescriptionBox, JumbfBox
-
     original = extract(mark("Hello world.", signer))
     assert original is not None
     store, _ = parse_superbox(original.raw)
@@ -625,11 +576,6 @@ def test_an_assertion_may_carry_a_content_type_other_than_cbor(
     checks. Only known CBOR/JSON content is decoded. The malformed-CBOR row remains a
     15.10.3.1 rejection.
     """
-    from c2patxt import _jumbf
-    from c2patxt._extract import _reparse
-    from c2patxt._jumbf import DescriptionBox, JumbfBox, parse_superbox
-    from c2patxt.manifest import LABEL_ASSERTION_STORE
-
     original = extract(mark("Hello world.", signer))
     assert original is not None
     store, _ = parse_superbox(original.raw)
@@ -678,42 +624,9 @@ def test_malformed_json_in_a_metadata_assertion_gets_the_json_code(signer: Signe
     A malformed JSON-LD ``c2pa.metadata`` assertion exists and hashes, so the precise
     result is ``assertion.json.invalid`` rather than ``assertion.missing``.
     """
-    from c2patxt import _jumbf
-    from c2patxt._extract import _reparse
-    from c2patxt._jumbf import JumbfBox, parse_superbox
-    from c2patxt.manifest import ASSERTION_METADATA, LABEL_ASSERTION_STORE
-
     original = extract(mark("Hello world.", signer))
     assert original is not None
-    store, _ = parse_superbox(original.raw)
-    manifest, _ = _reparse(store.content[0][1])
-
-    rebuilt: list[tuple[bytes, bytes]] = []
-    for tbox, payload in manifest.content:
-        child, _ = _reparse(payload)
-        if child.description.label == LABEL_ASSERTION_STORE:
-            widened: list[tuple[bytes, bytes]] = []
-            for inner_tbox, inner in child.content:
-                box, _ = _reparse(inner)
-                if box.description.label == ASSERTION_METADATA:
-                    box = JumbfBox(description=box.description, content=((b"json", b"{not json"),))
-                    widened.append((inner_tbox, _jumbf.serialize_superbox(box)[8:]))
-                else:
-                    widened.append((inner_tbox, inner))
-            child = JumbfBox(description=child.description, content=tuple(widened))
-        rebuilt.append((tbox, _jumbf.serialize_superbox(child)[8:]))
-
-    forged = _jumbf.serialize_superbox(
-        JumbfBox(
-            description=store.description,
-            content=(
-                (
-                    _jumbf.TBOX_SUPERBOX,
-                    _jumbf.serialize_superbox(JumbfBox(description=manifest.description, content=tuple(rebuilt)))[8:],
-                ),
-            ),
-        )
-    )
+    forged = _replace_assertion_content(original.raw, ASSERTION_METADATA, ((b"json", b"{not json"),))
 
     with pytest.raises(MarkCorruptError) as caught:
         parse_manifest_store(forged)
@@ -772,11 +685,6 @@ def test_json_decoding_is_scoped_to_json_ld_assertion_labels(
     content type in a custom assertion, so a JSON content box does not by itself make
     that assertion subject to a standard JSON-LD schema.
     """
-    from c2patxt import _jumbf
-    from c2patxt._extract import _reparse
-    from c2patxt._jumbf import DescriptionBox, JumbfBox, parse_superbox
-    from c2patxt.manifest import LABEL_ASSERTION_STORE
-
     original = extract(mark("Hello world.", signer))
     assert original is not None
     store, _ = parse_superbox(original.raw)
@@ -871,15 +779,10 @@ def test_a_metadata_assertion_requires_exactly_one_json_box(
 
 
 def test_duplicate_content_boxes_are_rejected_like_duplicate_labels(signer: Signer) -> None:
-    """``_children_with_bytes`` rejects two boxes under one LABEL, and says why:
-    "a third-party JUMBF reader may take the FIRST box where we took the last, so two
-    conforming implementations would authenticate different content from identical
-    bytes."
+    """Two cbor boxes in one assertion leave no defined authenticated value.
 
-    That argument applies unchanged one level down, and ``_content`` resolved duplicate
-    CONTENT boxes first-wins. Two cbor boxes in one assertion is the same ambiguity at
-    a smaller scale, with the same consequence: the bytes hash identically and two
-    readers extract different claims from them.
+    The bytes hash the same either way, but two readers can take different boxes from
+    them. A duplicate label one level up is rejected for the same reason.
     """
     original = extract(mark("Hello world.", signer))
     assert original is not None

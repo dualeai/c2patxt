@@ -10,8 +10,8 @@ import uuid
 import cbor2
 import pytest
 from cryptography import x509
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.types import CertificatePublicKeyTypes
+from cryptography.hazmat.primitives.serialization import Encoding
 
 from c2patxt import EmbedContext, _cbor, _cose, embed, extract
 from c2patxt._cose import (
@@ -39,10 +39,8 @@ COSE_VECTORS = pathlib.Path(__file__).parent / "vectors" / "cose"
 
 CLAIM = b"\xa1\x63abc\x01"  # any deterministically-encoded CBOR stands in for a claim
 
-
-@pytest.fixture
-def signer(signing_key: Ed25519PrivateKey, signing_certificate: x509.Certificate) -> Signer:
-    return Signer(private_key=signing_key, certificates=(signing_certificate,))
+#: ``["Signature1", ...`` up to the protected header: array(4), then text(10).
+_SIG_STRUCTURE_HEAD = bytes.fromhex("84 6a 5369676e617475726531")
 
 
 def _signed_claim(signer: Signer, claim: bytes = CLAIM) -> bytes:
@@ -61,29 +59,51 @@ def _verify_message(
     return parsed
 
 
+def _protected_from_spec(certificate: x509.Certificate) -> bytes:
+    """The protected header we emit, from RFC 9052, RFC 9360 and RFC 8949 by hand.
+
+    a2 map(2) | 01 27 alg: -8 (EdDSA) | 18 21 label 33 (x5chain) | 59 <len:2> <der>
+    One certificate is a bare bstr (RFC 9360). The fixture's DER needs the 2-byte head.
+    """
+    der = certificate.public_bytes(Encoding.DER)
+    assert 0x100 <= len(der) <= 0xFFFF
+    return bytes.fromhex("a2 0127 1821 59") + len(der).to_bytes(2, "big") + der
+
+
 def test_sig_structure_shape() -> None:
     """13.2.3: ["Signature1", protected, external_aad, payload]."""
-    decoded = _cbor.loads(sig_structure(b"\xa1\x01\x27", CLAIM))
-    assert decoded == ["Signature1", b"\xa1\x01\x27", b"", CLAIM]
+    # 43 a10127 protected bstr(3) | 40 empty external_aad | 46 a16361626301 payload bstr(6)
+    expected = _SIG_STRUCTURE_HEAD + bytes.fromhex("43a10127 40 46a16361626301")
+    assert sig_structure(b"\xa1\x01\x27", CLAIM) == expected
 
 
 def test_external_aad_is_always_zero_length() -> None:
     """13.2.3: "external authenticated data shall not be used"."""
-    decoded = _cbor.loads(sig_structure(b"", CLAIM))
-    assert isinstance(decoded, list)
-    assert decoded[2] == b""
+    # 40 empty protected | 40 empty external_aad | 46 a16361626301 payload bstr(6)
+    expected = _SIG_STRUCTURE_HEAD + bytes.fromhex("40 40 46a16361626301")
+    assert sig_structure(b"", CLAIM) == expected
 
 
-def test_the_payload_is_detached_as_nil_not_an_empty_bstr(signer: Signer) -> None:
-    """13.2.2 warns explicitly that a zero-length bstr does NOT mean detached."""
-    decoded = _cbor.loads(_signed_claim(signer))
-    assert isinstance(decoded, _cbor.Tagged)
-    assert decoded.tag == 18
-    body = decoded.value
-    assert isinstance(body, list)
-    assert body[2] is None, "payload slot must hold nil (0xf6)"
+def test_the_payload_is_detached_as_nil_not_an_empty_bstr(
+    signer: Signer, signing_certificate: x509.Certificate
+) -> None:
+    """13.2.2 warns explicitly that a zero-length bstr does NOT mean detached.
 
-    forged = _cbor.dumps(_cbor.Tagged(18, [body[0], {}, b"", body[3]]))
+    The whole message, by hand: d2 tag 18 | 84 array(4) | 59 <len:2> protected |
+    a1 63 706164 40 {"pad": h''} | f6 nil payload | 58 40 <signature>.
+    """
+    protected = _protected_from_spec(signing_certificate)
+    signed = _cose._prepare_signed_claim(signer, CLAIM)
+
+    assert _cose._serialize_signed_claim(signed) == (
+        bytes.fromhex("d2 84 59")
+        + len(protected).to_bytes(2, "big")
+        + protected
+        + bytes.fromhex("a1 63 706164 40 f6 58 40")
+        + signed.signature
+    )
+
+    forged = _cbor.dumps(_cbor.Tagged(18, [protected, {}, b"", signed.signature]))
     with pytest.raises(CoseError, match="detached"):
         parse(forged)
 
@@ -144,11 +164,9 @@ def test_a_validator_does_not_treat_unsigned_nonzero_padding_as_a_signature_fail
     _verify_message(message, CLAIM, signer.private_key.public_key())
 
 
-def test_x5chain_uses_integer_label_33_not_the_string(signer: Signer) -> None:
+def test_x5chain_uses_integer_label_33_not_the_string(signer: Signer, signing_certificate: x509.Certificate) -> None:
     """RFC 9360. C2PA: "use only the integer 33 as the label"."""
-    header = parse(_signed_claim(signer)).decoded_protected
-    assert COSE_HEADER_X5CHAIN == 33
-    assert "x5chain" not in header
+    assert parse(_signed_claim(signer)).protected == _protected_from_spec(signing_certificate)
 
 
 @pytest.mark.parametrize("label", [COSE_HEADER_X5CHAIN, "x5chain"], ids=["integer-33", "string-label"])
@@ -384,21 +402,13 @@ def test_no_vendored_sig_structure_vector_goes_unread() -> None:
 
 @pytest.mark.parametrize("name", _SIG_STRUCTURE_VECTORS)
 def test_our_sig_structure_matches_the_cose_wg_encoding(name: str) -> None:
-    """Check every applicable vendored COSE WG Sig_structure encoding.
+    """Reproduce each vendored COSE WG ``intermediates.ToBeSign_hex`` byte for byte.
 
-    Each file publishes ``intermediates.ToBeSign_hex`` -- the serialized
-    Sig_structure. Reproducing it byte for byte checks our assembly against the
-    standards working group's corpus rather than against our own encoder.
+    Eight rows are ES256 over P-256, one Ed25519 and one Ed448. The Sig_structure does
+    not depend on the algorithm; the protected headers differ in length, which is where
+    a width bug in the bstr encoding would show.
 
-    THE ALGORITHMS AND THE PROTECTED HEADERS DIFFER ACROSS THE ROWS, which is the
-    reason to run all of them: eight are ES256 over P-256 and one is Ed448, none of
-    which C2PA 13.2.1 permits us to SIGN with, but the Sig_structure is
-    algorithm-independent and a header of a different length is where a width bug in
-    the bstr encoding would show.
-
-    Their vectors attach the payload rather than detaching it, so the payload slot
-    carries their plaintext; the structure and the zero-length external_aad are what
-    is being compared.
+    Their vectors attach the payload, so the payload slot carries their plaintext.
     """
     doc = load_object(COSE_VECTORS / name)
     expected = bytes.fromhex(str_field(doc, "intermediates", "ToBeSign_hex"))
@@ -432,7 +442,7 @@ def test_the_one_vector_with_external_aad_is_a_negative_oracle() -> None:
     assert isinstance(protected, bytes)
     assert isinstance(payload, bytes)
 
-    assert aad == bytes.fromhex("11aa22bb33cc44dd550066 99".replace(" ", ""))
+    assert aad == bytes.fromhex("11aa22bb33cc44dd55006699")
     assert sig_structure(protected, payload) != expected
 
     # Everything BUT the aad agrees: put their aad back and the encoding matches.
@@ -449,47 +459,13 @@ def test_the_multi_signer_vector_is_the_shape_c2pa_excludes() -> None:
         parse(message)
 
 
-def _cbor_head(major: int, length: int) -> bytes:
-    """A definite-length CBOR head, RFC 8949 3.1. Transcribed, not imported."""
-    if length < 24:
-        return bytes([major << 5 | length])
-    if length < 0x100:
-        return bytes([major << 5 | 24, length])
-    if length < 0x10000:
-        return bytes([major << 5 | 25]) + length.to_bytes(2, "big")
-    return bytes([major << 5 | 26]) + length.to_bytes(4, "big")
+def test_a_signature_embed_produced_verifies_over_an_independent_sig_structure(signer: Signer) -> None:
+    """The producer side of the COSE claim, checked against cbor2 and cryptography.
 
-
-def _to_be_signed(protected: bytes, payload: bytes) -> bytes:
-    """RFC 9052 4.4 Sig_structure, built from the RFC rather than from ``_cose``.
-
-    ``[ "Signature1", protected, external_aad, payload ]`` as a definite-length
-    four-element array. ``external_aad`` is empty because C2PA 13.2.3 forbids it.
-    """
-    return (
-        b"\x84"
-        + _cbor_head(3, len(b"Signature1"))
-        + b"Signature1"
-        + _cbor_head(2, len(protected))
-        + protected
-        + _cbor_head(2, 0)
-        + _cbor_head(2, len(payload))
-        + payload
-    )
-
-
-def test_a_signature_embed_produced_verifies_over_a_hand_built_sig_structure(signer: Signer) -> None:
-    """The producer side of the COSE claim, checked against the RFC not against us.
-
-    ``test_our_sig_structure_matches_the_cose_wg_encoding`` reproduces cose-wg's
-    ToBeSign from THEIR protected header and THEIR payload. It never touches a
-    signature this package produced, so a claim signed over the wrong bytes would
-    pass it and pass ``verify()`` too -- the same wrong assembly on both sides.
-
-    Here the message comes out of a real ``embed``. The Sig_structure is rebuilt by
-    ``_to_be_signed`` above, and the arbiter is Ed25519 verification in
-    ``cryptography``: it succeeds only if the bytes we signed are the bytes RFC 9052
-    says to sign.
+    The cose-wg test above never touches a signature this package produced, so a
+    claim signed over the wrong bytes would pass it, and pass ``verify()`` too, which
+    shares the assembly. Here cbor2 builds RFC 9052 4.4's Sig_structure, with the
+    zero-length external_aad C2PA 13.2.3 requires, and Ed25519 verification decides.
     """
     marked = embed("Signed.", signer, DISCLOSURE, context=_PINNED)
     store = extract(marked)
@@ -498,7 +474,7 @@ def test_a_signature_embed_produced_verifies_over_a_hand_built_sig_structure(sig
     message = parse(store.signature)
     signer.private_key.public_key().verify(
         message.signature,
-        _to_be_signed(message.protected, store.claim_bytes),
+        cbor2.dumps(["Signature1", message.protected, b"", store.claim_bytes]),
     )
 
 

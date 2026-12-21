@@ -5,7 +5,6 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
-import re
 import uuid
 
 import pytest
@@ -14,11 +13,7 @@ from c2patxt import EmbedContext, _jumbf, embed, extract
 from c2patxt._extract import parse_manifest_store
 from c2patxt.manifest import (
     ASSERTION_HASH_DATA,
-    ASSERTION_METADATA,
     HASH_ALGORITHMS,
-    LABEL_CLAIM,
-    LABEL_CLAIM_SIGNATURE,
-    UUID_MANIFEST_STORE,
     Assertion,
     Claim,
     ManifestStore,
@@ -92,7 +87,7 @@ def _embedded_store(
 
 
 def _nested_superboxes(box: _jumbf.JumbfBox) -> list[_jumbf.JumbfBox]:
-    """Parse nested JUMBF boxes without duplicating their codec."""
+    """Parse the superboxes nested in ``box``. LBox 0 runs a header to the payload end."""
     children: list[_jumbf.JumbfBox] = []
     for kind, payload in box.content:
         if kind != _jumbf.TBOX_SUPERBOX:
@@ -105,27 +100,29 @@ def _nested_superboxes(box: _jumbf.JumbfBox) -> list[_jumbf.JumbfBox]:
 
 def test_store_parses_as_a_jumbf_superbox_with_the_right_label() -> None:
     box, end = _jumbf.parse_superbox(_store())
-    assert box.description.uuid == UUID_MANIFEST_STORE
+    assert box.description.uuid == bytes.fromhex("63327061 0011 0010 8000 00aa00389b71"), "c2pa (11.1.4.2)"
     assert box.description.label == "c2pa"
     assert end == len(_store())
 
 
 def test_the_manifest_label_is_a_c2pa_urn(signer: Signer) -> None:
-    """C2PA 8.1 labels each manifest ``urn:c2pa:<uuid>``."""
-    assert _embedded_store(signer).manifest_label == f"urn:c2pa:{MANIFEST_UUID}"
+    """C2PA 8.1 labels each manifest ``urn:c2pa:<uuid>``.
+
+    The grammar, from 11.1.4.2::
+
+        c2pa_urn       = c2pa-namespace UUID [claim-generator [version-reason]]
+        c2pa-namespace = "urn:c2pa:"
+    """
+    assert _embedded_store(signer).manifest_label == "urn:c2pa:00000000-0000-4000-8000-000000000001"
 
 
 def test_the_manifest_holds_assertion_store_claim_and_signature() -> None:
     """11.1.4.2 structure, in order."""
     store, _ = _jumbf.parse_superbox(_store())
-    manifest, _ = _jumbf.parse_superbox(b"\x00\x00\x00\x00jumb" + store.content[0][1])
+    (manifest,) = _nested_superboxes(store)
+    labels = [child.description.label for child in _nested_superboxes(manifest)]
     assert len(manifest.content) == 3
-
-    labels: list[str | None] = []
-    for _, payload in manifest.content:
-        child, _ = _jumbf.parse_superbox(b"\x00\x00\x00\x00jumb" + payload)
-        labels.append(child.description.label)
-    assert labels == ["c2pa.assertions", LABEL_CLAIM, LABEL_CLAIM_SIGNATURE]
+    assert labels == ["c2pa.assertions", "c2pa.claim.v2", "c2pa.signature"]
 
 
 def test_representative_signed_inputs_change_the_bytes() -> None:
@@ -176,9 +173,9 @@ def test_metadata_is_json_ld_in_a_json_content_box(signer: Signer) -> None:
     outer, _ = _jumbf.parse_superbox(_embedded_store(signer).raw)
     manifest = _nested_superboxes(outer)[0]
     assertion_store = next(box for box in _nested_superboxes(manifest) if box.description.label == "c2pa.assertions")
-    metadata = next(box for box in _nested_superboxes(assertion_store) if box.description.label == ASSERTION_METADATA)
+    metadata = next(box for box in _nested_superboxes(assertion_store) if box.description.label == "c2pa.metadata")
 
-    assert metadata.description.uuid == _jumbf.UUID_JSON
+    assert metadata.description.uuid == bytes.fromhex("6a736f6e 0011 0010 8000 00aa00389b71"), "json (11.1.1)"
     assert len(metadata.content) == 1
     kind, raw = metadata.content[0]
     assert kind == b"json"
@@ -190,9 +187,10 @@ def test_metadata_is_json_ld_in_a_json_content_box(signer: Signer) -> None:
 
 
 def test_claim_carries_the_fields_15_6_2_requires(signer: Signer) -> None:
-    """A claim missing any of these is claim.malformed on read."""
+    """The four fields 15.6.2 requires, plus ``alg``. Without one of the four, a claim is
+    claim.malformed on read."""
     fields = _embedded_store(signer, generator_version="0.1.0").claim
-    assert {"instanceID", "signature", "created_assertions", "claim_generator_info"} <= set(fields)
+    assert set(fields) == {"instanceID", "signature", "created_assertions", "claim_generator_info", "alg"}
 
     # A map, not an array. The two claim versions differ here:
     #   claim-map    (v1): "claim_generator_info": [1* generator-info-map]
@@ -239,14 +237,21 @@ def test_hashed_uri_excludes_the_superbox_header() -> None:
     Getting this wrong yields a claim that verifies structurally while every
     assertion link fails.
     """
-    assertion = Assertion(label="c2pa.actions", payload={"a": 1})
-    box = assertion.to_box()
+    box = Assertion(label="c2pa.actions", payload={"a": 1}).to_box()
     link = hashed_uri(box, "self#jumbf=c2pa.assertions/c2pa.actions")
 
-    serialized = _jumbf.serialize_superbox(box)
-    assert link["hash"] == hashlib.sha256(serialized[8:]).digest()
-    assert link["hash"] != hashlib.sha256(serialized).digest()
-    assert link["alg"] == "sha256"
+    # The superbox body, without its "0000003a 6a756d62" header (LBox 58, "jumb").
+    body = bytes.fromhex(
+        "00000026 6a756d64"  # LBox 38 = 8 + 16 + 1 + 13, TBox "jumd"
+        "63626f72 00110010 800000aa 00389b71"  # UUID: "cbor" + the 11.1.1 suffix
+        "03 63327061 2e616374 696f6e73 00"  # toggles: requestable | label; "c2pa.actions" NUL
+        "0000000c 63626f72 a1616101"  # LBox 12, TBox "cbor", {"a": 1}
+    )
+    assert link == {
+        "url": "self#jumbf=c2pa.assertions/c2pa.actions",
+        "alg": "sha256",
+        "hash": hashlib.sha256(body).digest(),
+    }
 
 
 def test_only_the_three_permitted_hash_algorithms_exist() -> None:
@@ -326,8 +331,6 @@ def test_hash_data_is_none_when_the_manifest_has_no_hard_binding() -> None:
 
 def test_hash_data_is_none_when_the_assertion_is_not_a_map() -> None:
     """Malformed input must not crash a parsed view."""
-    from c2patxt.manifest import ManifestStore
-
     store = ManifestStore(
         manifest_label="urn:c2pa:x",
         claim={},
@@ -338,23 +341,6 @@ def test_hash_data_is_none_when_the_assertion_is_not_a_map() -> None:
         raw=b"",
     )
     assert store.hash_data is None
-
-
-def test_the_manifest_label_uses_the_required_uuid_v4(signer: Signer) -> None:
-    """C2PA 8.1 requires a version-4 UUID in every manifest identifier.
-
-    The label also follows 11.1.4.2's ``urn:c2pa`` form::
-
-        c2pa_urn       = c2pa-namespace UUID [claim-generator [version-reason]]
-        c2pa-namespace = "urn:c2pa:"
-    """
-    manifest_uuid = uuid.UUID("8f14e45f-ea18-4c9b-b3a2-7d1e6f0a5b2c")
-    label = _embedded_store(signer, manifest_uuid=manifest_uuid).manifest_label
-    assert label == f"urn:c2pa:{manifest_uuid}"
-    assert re.fullmatch(
-        r"urn:c2pa:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
-        label,
-    )
 
 
 @pytest.mark.parametrize("manifest_uuid", [uuid.UUID(int=0), uuid.UUID(int=7)])
@@ -385,23 +371,15 @@ def test_public_builder_enforces_generator_name_utf8_byte_bounds() -> None:
             _store(generator_name=invalid)
 
 
-def test_the_manifest_label_uses_pythons_lowercase_uuid_form(signer: Signer) -> None:
-    """Lowercase UUID text satisfies 8.1; RFC 9562 permits either case.
+def test_the_manifest_label_uses_lowercase_hex(signer: Signer) -> None:
+    """We emit lowercase hex, which 8.1 permits.
 
-    ``c2pa_urn = "urn:c2pa:" UUID``, and the UUID's hex digits come from RFC 5234's
-    core ``HEXDIG = DIGIT / "A" / "B" / "C" / "D" / "E" / "F"`` -- uppercase as written.
-    Python's ``uuid`` stringifies lowercase. RFC 5234 2.3 makes ABNF string terminals
-    case-insensitive, so the terminal
-    ``"A"`` matches ``a``; a grammar needing case sensitivity uses RFC 7405's ``%s``
-    prefix, which 8.1 does not. Python's stable lowercase form is the producer's wire
-    choice, not an RFC 9562 requirement.
+    8.1's UUID uses RFC 5234's ``HEXDIG``, written uppercase, but RFC 5234 2.3 makes
+    ABNF string terminals case-insensitive, so ``"A"`` matches ``a``.
     """
     # Hex digits above 9 in every group make case observable.
-    manifest_uuid = uuid.UUID("abcdefab-cdef-4bcd-abcd-efabcdefabcd")
-    assert str(manifest_uuid) != str(manifest_uuid).upper(), "the fixture must not be case-neutral"
+    manifest_uuid = uuid.UUID("ABCDEFAB-CDEF-4BCD-ABCD-EFABCDEFABCD")
 
     label = _embedded_store(signer, manifest_uuid=manifest_uuid).manifest_label
 
-    assert label == f"urn:c2pa:{manifest_uuid}"
-    assert label != label.upper(), "the emitted label must preserve lowercase hex"
-    assert re.fullmatch(r"urn:c2pa:[0-9a-f-]{36}", label), "and must match 8.1's shape, lowercase"
+    assert label == "urn:c2pa:abcdefab-cdef-4bcd-abcd-efabcdefabcd"

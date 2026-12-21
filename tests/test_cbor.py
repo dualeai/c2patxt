@@ -6,6 +6,7 @@ decodes those fixed external bytes; it is not the encoder oracle.
 
 from __future__ import annotations
 
+import math
 import pathlib
 import re
 from typing import TypeGuard
@@ -74,7 +75,6 @@ def test_map_keys_are_sorted_bytewise_not_length_first() -> None:
 
     assert ours.hex() == "a21821002700", "33 (0x1821) sorts before -8 (0x27) bytewise"
     assert theirs.hex() == "a22700182100", "cbor2 puts the shorter key first"
-    assert ours != theirs, "if these ever agree, re-check which rule cbor2 implements"
 
 
 def test_shortest_form_is_required_on_encode() -> None:
@@ -132,18 +132,16 @@ def test_unknown_tags_are_refused_by_the_writer_and_carried_by_the_reader() -> N
     with pytest.raises(ValueError, match="tag 55799 is not permitted"):
         dumps(Tagged(55799, 1))
 
-    # Tag 1, epoch-based date/time: named by 6.9, and previously a hard reject on read.
+    # Tag 1, epoch-based date/time; the bytes are RFC 8949 Appendix A's.
     assert loads(bytes.fromhex("c11a514b67b0")) == Tagged(1, 1363896240)
-    # A tag nobody has defined is carried too. Whether it is ALLOWED in a given position
-    # is a CDDL question, answered by validation, not by the decoder.
+    # An unassigned tag is carried too. Whether it is allowed in a given position is a
+    # CDDL question for validation, not for the decoder.
     assert loads(bytes.fromhex("d9d9f701")) == Tagged(55799, 1)
 
 
 def test_the_tdate_tag_round_trips() -> None:
-    """RFC 8949 3.4.1 tag 0, the form the spec's own example uses:
-    ``0("2023-02-11T09:00:00Z")``."""
-    # 0xc0 tag(0), 0x74 text(20), then the 20 ASCII bytes. This is RFC 8949
-    # Appendix A's own vector, so the bytes come from the RFC rather than from us.
+    """RFC 8949 3.4.1 tag 0, the ``tdate`` form C2PA 6.9 names as the default."""
+    # RFC 8949 Appendix A: 0xc0 tag(0), 0x74 text(20), then the 20 ASCII bytes.
     encoded = bytes.fromhex("c074") + b"2013-03-21T20:04:00Z"
     assert loads(encoded) == Tagged(0, "2013-03-21T20:04:00Z")
     assert dumps(Tagged(0, "2013-03-21T20:04:00Z")) == encoded
@@ -209,16 +207,15 @@ def test_bool_is_not_encoded_as_an_integer() -> None:
     assert dumps(1).hex() == "01"
 
 
-#: One RFC 8949 Appendix A item: its description and its PUBLISHED bytes.
+#: One RFC 8949 Appendix A item: description, PUBLISHED bytes, and whether it is the
+#: deterministic encoding of its value.
 #:
-#: The sidecar's ``decoded`` field is deliberately NOT carried. It is CBOR diagnostic
-#: notation, and comparing a Python value against it would mean writing an EDN parser
-#: -- so the oracle for the decoded value is cbor2, an independent implementation,
-#: which is stronger than a string we would have had to interpret ourselves.
+#: The sidecar's ``decoded`` field is CBOR diagnostic notation, so it is not carried:
+#: reading it would need an EDN parser. cbor2, an independent decoder, is the oracle
+#: for the decoded value instead.
 _CorpusItem = tuple[str, bytes, bool]
 
-#: Total items across mt0-mt6. Asserted so a corpus that silently shrinks -- a bad
-#: merge, a truncated download -- fails the build instead of quietly testing less.
+#: Total items across mt0-mt6. Asserted so a truncated corpus fails the build.
 _CORPUS_ITEM_COUNT = 70
 
 
@@ -255,11 +252,8 @@ def test_the_corpus_has_not_silently_shrunk() -> None:
 def _only_the_reader_admits(value: object) -> bool:
     """True if ``value`` contains something ``loads`` accepts and ``dumps`` refuses.
 
-    That is exactly a float, or a tag outside the two we emit. Recursive, because the
-    corpus nests them inside arrays and maps.
+    That is a float, a ``SimpleValue``, or a tag outside the two we emit, at any depth.
     """
-    if isinstance(value, bool):  # bool before float: it is not a float, and int is not either
-        return False
     if isinstance(value, (float, SimpleValue)):
         return True
     if isinstance(value, Tagged):
@@ -277,10 +271,8 @@ def test_each_appendix_a_item_meets_its_own_expectation(
 ) -> None:
     """Every RFC 8949 Appendix A item, fed as its PUBLISHED BYTES.
 
-    The vendored ``roundtrip`` field identifies each non-preferred float encoding.
-    Those exact vectors must fail; every other Appendix A vector must decode. This is
-    per-vector, so rejecting a valid simple value cannot be hidden by accidentally
-    accepting a different non-deterministic float.
+    The vendored ``roundtrip: false`` field marks each non-preferred float encoding.
+    Those vectors must fail; every other one must decode and agree with cbor2.
     """
     if not deterministic:
         with pytest.raises(CborDecodeError):
@@ -295,18 +287,15 @@ def test_each_appendix_a_item_meets_its_own_expectation(
         expected = 23 if oracle is undefined else oracle.value if isinstance(oracle, CBORSimpleValue) else None
         assert value.value == expected, f"{description}: simple value disagreed"
     elif isinstance(value, Tagged) and value.tag == TAG_DATETIME:
-        # cbor2 resolves tag 0 into a datetime; we keep the tagged STRING, because a
-        # verifier must re-encode the exact bytes it was given and a parsed datetime
-        # cannot reproduce, say, a "+00:00" offset written as "Z". Compare through
-        # the reference decoder's own parse of our string instead of demanding the
-        # same Python type.
+        # cbor2 turns tag 0 into a datetime; we keep the tagged string, because a
+        # datetime cannot say whether the offset was written "Z" or "+00:00". Compare
+        # through cbor2's parse of our re-encoding.
         assert cbor2.loads(dumps(value)) == oracle, f"{description}: tdate disagreed"
     elif not _only_the_reader_admits(value):
         assert value == oracle, f"{description}: disagreed with the reference decoder"
 
     if _only_the_reader_admits(value):
-        # The reader accepts foreign tags, floats and opaque simple values, while the
-        # producer deliberately emits none of them. Pin that boundary per vector.
+        # The reader accepts these; the producer emits none of them.
         with pytest.raises((TypeError, ValueError)):
             dumps(value)
         return
@@ -326,15 +315,14 @@ def _sidecar_items(name: str) -> list[tuple[str, bytes]]:
     return items
 
 
-#: Two items in the ill-formed corpus that this decoder ACCEPTS, correctly. Their
-#: upstream file is titled "Inputs that should fail for RFC 8949", which is RFC 8949
-#: VALIDITY -- wider than well-formedness. A tag 0 whose content is a map is invalid
-#: under 5.3.2 and still well-formed under Appendix C, and C2PA 15.10.3.1 rejects only
-#: content that is "NOT WELL-FORMED CBOR". Refusing them would be over-strictness, and
-#: it would contradict ``test_the_decoder_preserves_any_well_formed_tag``.
-_WELL_FORMED_BUT_TAG_INVALID = {
-    "date: unexpected object instead of offset",
-    "date: unexpected object instead of string",
+#: Two items in the ill-formed corpus that this decoder ACCEPTS, correctly, with the
+#: value each decodes to. The upstream file holds "Inputs that should fail for RFC
+#: 8949", which means RFC 8949 VALIDITY, wider than well-formedness. A date tag over a
+#: map is invalid under 5.3.2 and still well-formed under Appendix C, and C2PA
+#: 15.10.3.1 rejects only content that is not well-formed CBOR.
+_WELL_FORMED_BUT_TAG_INVALID: dict[str, object] = {
+    "date: unexpected object instead of offset": Tagged(1, {"a": 0}),
+    "date: unexpected object instead of string": Tagged(0, {"a": 0}),
 }
 
 #: Items in each vendored sidecar. Asserted so a truncated download fails the build
@@ -367,15 +355,14 @@ def _is_object_list(value: object) -> TypeGuard[list[object]]:
 
 @pytest.mark.parametrize(("description", "payload"), _sidecar_items("bad"), ids=lambda item: str(item)[:60])
 def test_the_ill_formed_corpus_is_refused_with_our_own_error(description: str, payload: bytes) -> None:
-    """cbor-wg's ``rfc8949/bad`` corpus: 47 inputs that must not decode.
+    """cbor-wg's ``rfc8949/bad`` corpus: 45 of its 47 inputs must not decode.
 
-    THE EXCEPTION TYPE IS PART OF THE ASSERTION. ``verify()`` is documented never to
-    raise on hostile input, and it converts ``CborDecodeError`` and nothing else; a
-    ``struct.error`` or an ``IndexError`` escaping the decoder would reach a caller
-    from a manifest an attacker wrote.
+    THE EXCEPTION TYPE IS PART OF THE ASSERTION. ``verify()`` must never raise on
+    hostile input, and it converts ``CborDecodeError`` and nothing else; a
+    ``struct.error`` or an ``IndexError`` from the decoder would reach the caller.
     """
     if description in _WELL_FORMED_BUT_TAG_INVALID:
-        loads(payload)  # accepted on purpose; see the constant above
+        assert loads(payload) == _WELL_FORMED_BUT_TAG_INVALID[description]
         return
     with pytest.raises(CborDecodeError):
         loads(payload)
@@ -383,11 +370,9 @@ def test_the_ill_formed_corpus_is_refused_with_our_own_error(description: str, p
 
 @pytest.mark.parametrize(("description", "payload"), _sidecar_items("streaming"), ids=lambda item: str(item)[:60])
 def test_every_indefinite_length_item_in_the_corpus_is_refused(description: str, payload: bytes) -> None:
-    """RFC 8949 Appendix A's streaming vectors, all eleven.
+    """RFC 8949 Appendix A's streaming vectors, all eleven, as published.
 
-    4.2.1 requires definite lengths, so every one of these is a refusal. They are the
-    published encodings rather than ones we constructed, which is the difference from
-    ``test_indefinite_lengths_are_rejected`` three hand-written rows above.
+    4.2.1 requires definite lengths, so every one of these is a refusal.
     """
     assert description
     with pytest.raises(CborDecodeError):
@@ -552,31 +537,28 @@ def test_the_decoder_preserves_any_well_formed_tag(name: str, encoded: bytes, ex
     ],
 )
 def test_the_decoder_reads_floats(name: str, encoded: bytes, expected: float) -> None:
-    """The CDDL puts floats in ``coordinate-map`` and ``shape-map`` (x, y, width, height),
-    reachable from an action's ``changes`` field and from ``regionOfInterest`` in an
-    assertion's metadata. A region expressed with a fractional coordinate -- the
-    ordinary case -- made the manifest unreadable.
+    """The CDDL puts floats in ``coordinate-map`` and ``shape-map``, reachable from an
+    action's ``changes`` and from ``regionOfInterest`` in assertion metadata, so a
+    fractional coordinate must decode.
 
-    All three widths, because RFC 8949 defines them as three encodings of one type and
-    a decoder that read only float64 would still refuse the compact forms a
-    deterministic encoder prefers.
-
-    Every vector uses the shortest form of its value. The wider vectors are values that
-    genuinely need the width: 0.1 is not representable in
-    float16, and 1e300 overflows both narrower forms.
+    All three widths, each in the shortest form of its value.
     """
     assert loads(encoded) == expected
 
 
 def test_reader_and_writer_keep_their_distinct_cbor_scopes() -> None:
-    """The well-formed-input reader accepts values outside the producer subset.
+    """The reader accepts well-formed values that the writer refuses to emit.
 
-    Deterministic encoding is a producer obligation (RFC 8949 4.2.1) and our output is
-    a wire commitment: any change to the bytes we emit is a MAJOR version of this
-    package and of the vector file. Reader acceptance does not authorize writer output.
+    What we emit is a wire commitment (a change is a MAJOR version), so the writer
+    stays narrow while the reader takes any well-formed input.
     """
+    # f9 3c00: 1.0 as a half-precision float (RFC 8949 Appendix A).
+    assert loads(bytes.fromhex("f93c00")) == 1.0
     with pytest.raises(TypeError, match="float"):
-        dumps(1.5)
+        dumps(1.0)
+
+    # d8 25 41 78: tag 37 (binary UUID) over the one-byte string "x".
+    assert loads(bytes.fromhex("d8254178")) == Tagged(37, b"x")
     with pytest.raises(ValueError, match="tag 37 is not permitted"):
         dumps(Tagged(37, b"x"))
 
@@ -606,11 +588,8 @@ def test_a_float_that_is_not_the_shortest_form_is_rejected(name: str, encoded_he
 def test_the_canonical_nan_is_accepted() -> None:
     """``f97e00`` is the ONE NaN encoding 4.2.2 permits, and it must decode.
 
-    Asserted separately because NaN cannot be compared by value -- it is unequal to
-    itself -- so it cannot ride in the parametrized equality table above.
+    Separate from the float table because NaN is unequal to itself.
     """
-    import math
-
     value = loads(bytes.fromhex("f97e00"))
     assert isinstance(value, float)
     assert math.isnan(value)

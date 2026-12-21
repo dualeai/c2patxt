@@ -8,15 +8,11 @@ from __future__ import annotations
 
 import uuid as uuid_module
 
-import pytest
-from cryptography import x509
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
 from c2patxt import EmbedContext, _cose, _jumbf, embed, extract
 from c2patxt._jumbf import parse_superbox
-from c2patxt._selectors import selector_to_byte
-from c2patxt.constants import HEADER_SIZE, MAGIC, MARKER
+from c2patxt.constants import MARKER
 from c2patxt.signing import Signer
+from tests._a8 import selector_bytes
 from tests.conftest import DISCLOSURE, WHEN
 
 UUID = _jumbf.content_type_uuid(b"cbor")
@@ -26,11 +22,6 @@ _PINNED = EmbedContext(
     instance_id="xmp:iid:pinned",
     when=WHEN,
 )
-
-
-@pytest.fixture(scope="session")
-def signer(signing_key: Ed25519PrivateKey, signing_certificate: x509.Certificate) -> Signer:
-    return Signer(private_key=signing_key, certificates=(signing_certificate,))
 
 
 def _description(toggles: int, tail: bytes) -> bytes:
@@ -78,23 +69,18 @@ def test_our_padding_uses_the_c2pa_unprotected_cose_header(signer: Signer) -> No
 
     The selector run ends at ``manifestLength``; 18.5.2's signed data-hash pad stays
     zero-filled, and size-control bytes live in the COSE unprotected map.
-
-    Unlike the hand-built parser cases above, this drives the encoder because the
-    requirement concerns the bytes it emits.
     """
     marked = embed("Hello world.", signer, DISCLOSURE, context=_PINNED)
     store = extract(marked)
     assert store is not None
 
-    wrapper = marked[marked.index(MARKER) :]
-    body = bytes(selector_to_byte(ord(char)) or 0 for char in wrapper[len(MARKER) :])
-    declared = int.from_bytes(body[len(MAGIC) + 1 : len(MAGIC) + 1 + 4], "big")
+    body = selector_bytes(marked[marked.index(MARKER) + 1 :])
+    declared = int.from_bytes(body[9:13], "big")
 
     # header is magic(8) + version(1) + manifestLength(4); nothing may follow the store
+    assert body[:13] == b"C2PATXT\x00\x01" + declared.to_bytes(4, "big")
     assert declared == len(store.raw), f"declared {declared} B, store is {len(store.raw)} B"
-    assert len(body) == HEADER_SIZE + declared, (
-        f"{len(body) - HEADER_SIZE - declared} B of selector run past the manifest"
-    )
+    assert bytes(body[13:]) == store.raw, "the run past the header is not the manifest store"
 
     # 18.5.2's signed data-hash pad stays mandatory, empty and zero-filled. The size
     # control comes from 10.4.2's zero-filled unprotected COSE header; 10.4.4 permits

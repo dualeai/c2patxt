@@ -8,6 +8,7 @@ from c2patxt._locate import Span, find_wrappers, locate
 from c2patxt._selectors import build_wrapper, bytes_to_selectors
 from c2patxt.constants import MARKER
 from c2patxt.exceptions import MarkCorruptError
+from tests._a8 import selectors
 from tests.vectors.loader import Vector, load_vectors
 
 VECTORS = load_vectors()
@@ -28,7 +29,7 @@ def test_span_covers_the_marker_and_the_run() -> None:
     assert span.utf8_start == len(b"Doc.")
     assert span.utf8_stop == len(text.encode("utf-8"))
     # A.8.4.2 defines the wrapper as the marker followed by the selector run.
-    assert text.encode("utf-8")[span.utf8_start :].startswith(MARKER.encode("utf-8"))
+    assert text.encode("utf-8")[span.utf8_start :].startswith(b"\xef\xbb\xbf"), "U+FEFF in UTF-8"
 
 
 def test_offsets_are_bytes_not_code_points() -> None:
@@ -71,7 +72,8 @@ def test_wrapper_extent_comes_from_declared_length_not_run_end() -> None:
     span = locate(text)
     assert span is not None
     assert find_wrappers(text)[0].payload == PAYLOAD
-    assert span.utf8_stop == len(("Doc." + build_wrapper(PAYLOAD)).encode("utf-8"))
+    header = b"C2PATXT\x00\x01" + len(PAYLOAD).to_bytes(4, "big")
+    assert span.utf8_stop == len(("Doc." + MARKER + selectors(header + PAYLOAD)).encode("utf-8"))
     assert span.utf8_stop < len(text.encode("utf-8")), "trailing selectors excluded"
 
 
@@ -95,7 +97,7 @@ def test_two_wrappers_are_both_found_and_the_first_one_is_the_answer() -> None:
 def test_malformed_wrapper_raises_rather_than_silently_skipping() -> None:
     """A matched magic asserts intent, so structural damage is a real failure."""
     text = "Doc." + build_wrapper(PAYLOAD)
-    with pytest.raises(MarkCorruptError):
+    with pytest.raises(MarkCorruptError, match="declared manifestLength 4 exceeds the 3 bytes available"):
         locate(text[:-1])  # drop one payload selector
 
 

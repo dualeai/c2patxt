@@ -1,8 +1,10 @@
-"""Byte-to-selector codec, validated against the spec formula and the vector file."""
+"""Byte-to-selector codec, checked against Unicode character names and the vector file."""
 
 from __future__ import annotations
 
+import pickle
 import struct
+import unicodedata
 
 import pytest
 
@@ -16,26 +18,26 @@ from c2patxt._selectors import (
 )
 from c2patxt.constants import HEADER_SIZE, MAGIC, MAX_MANIFEST_LENGTH
 from c2patxt.exceptions import C2paTextError, MarkCorruptError
+from c2patxt.status import StatusCode
+from tests._a8 import selectors
 from tests.vectors.loader import Vector, load_vectors
 
 VECTORS = load_vectors()
 
 
-def _selectors_from_spec(payload: bytes) -> str:
-    """A.8.3.1 written as literals, independent of the package tables."""
-    return "".join(chr(0xFE00 + value) if value < 0x10 else chr(0xE0100 + value - 0x10) for value in payload)
+def test_every_byte_matches_the_unicode_character_database_in_both_directions() -> None:
+    """A.8.3.1 over all 256 byte values, against the Unicode names of VS1 to VS256.
 
-
-def test_every_byte_matches_the_spec_formula_in_both_directions() -> None:
-    """A.8.3.1 over the complete 256-value domain, using literal code points."""
+    U+FE00-U+FE0F are VS1-VS16 and U+E0100-U+E01EF are VS17-VS256, so the formula's
+    two blocks and their boundary come from Unicode data, not from our arithmetic.
+    """
     for value in range(256):
-        codepoint = 0xFE00 + value if value < 0x10 else 0xE0100 + value - 0x10
-        assert byte_to_selector(value) == chr(codepoint)
-        assert selector_to_byte(codepoint) == value
+        selector = byte_to_selector(value)
+        assert unicodedata.name(selector) == f"VARIATION SELECTOR-{value + 1}"
+        assert selector_to_byte(ord(selector)) == value
 
     payload = bytes(range(256))
-    expected = _selectors_from_spec(payload)
-    assert bytes_to_selectors(payload) == expected
+    assert bytes_to_selectors(payload) == selectors(payload)
 
 
 @pytest.mark.parametrize("value", [-1, 256, 1000])
@@ -50,7 +52,7 @@ def test_non_bytes_are_rejected(value: int) -> None:
         0xFDFF,  # just below the low block
         0xFE10,  # just above the low block
         0xE00FF,  # just below the high block
-        0xE01F0,  # just above the high block -- the classic off-by-one
+        0xE01F0,  # just above the high block
         0x41,  # "A"
         0xFEFF,  # the marker itself is NOT a selector
     ],
@@ -74,9 +76,11 @@ def test_manifest_length_limit_is_inclusive_for_builder_and_parser() -> None:
     body = MAGIC + b"\x01" + struct.pack(">I", MAX_MANIFEST_LENGTH) + payload
     assert parse_wrapper_body(body) == payload
 
-    with pytest.raises(ValueError, match="exceeds"):
+    # "-byte limit" names the cap. The overrun check also says "exceeds", so matching
+    # that word alone would pass with the cap off by one.
+    with pytest.raises(ValueError, match="-byte limit"):
         build_wrapper(b"\x00" * (MAX_MANIFEST_LENGTH + 1))
-    with pytest.raises(MarkCorruptError, match="exceeds"):
+    with pytest.raises(MarkCorruptError, match="-byte limit"):
         parse_wrapper_body(MAGIC + b"\x01" + struct.pack(">I", MAX_MANIFEST_LENGTH + 1))
 
 
@@ -92,13 +96,9 @@ def test_parse_rejects_a_short_header() -> None:
 
 
 def test_parse_rejects_an_oversized_declared_length() -> None:
-    """A 13-byte header cannot raise the accepted manifest cap.
-
-    Thirteen is `HEADER_SIZE`, and the body below is exactly that: magic(8) +
-    version(1) + manifestLength(4).
-    """
+    """The cap applies to the declared length, before the payload is read."""
     body = MAGIC + bytes([1]) + struct.pack(">I", 0xFFFFFFFF)
-    with pytest.raises(MarkCorruptError, match="exceeds the"):
+    with pytest.raises(MarkCorruptError, match="-byte limit"):
         parse_wrapper_body(body)
 
 
@@ -110,8 +110,6 @@ def test_parse_rejects_a_length_that_overruns_the_run() -> None:
 
 def test_corrupt_error_is_catchable_both_ways_and_picklable() -> None:
     """Structured attributes survive a process boundary; see __reduce__."""
-    import pickle
-
     original = MarkCorruptError("boom", 1, 3)
     assert isinstance(original, C2paTextError)
     assert isinstance(original, ValueError)
@@ -121,8 +119,8 @@ def test_corrupt_error_is_catchable_both_ways_and_picklable() -> None:
 
 
 def test_corrupt_error_message_is_truncation_aware() -> None:
-    assert "end of text" in str(MarkCorruptError("boom", 99, 3))
-    assert "byte 1" in str(MarkCorruptError("boom", 1, 3))
+    assert str(MarkCorruptError("boom", 99, 3)) == "boom (at end of text)"
+    assert str(MarkCorruptError("boom", 1, 3)) == "boom (at byte 1)"
 
 
 @pytest.mark.parametrize(
@@ -139,13 +137,12 @@ def test_embed_vectors_reproduce(vector: Vector) -> None:
 def test_the_scanner_decodes_every_selector_value_from_a_literal_wrapper() -> None:
     """Drive the regex and decode table through their real boundary.
 
-    The wrapper comes from the A.8 literals rather than ``build_wrapper``. A missing
-    regex range or translation-table entry must therefore fail at the scanner instead
-    of being hidden by agreement between our encoder and decoder.
+    The wrapper comes from Unicode names, not ``build_wrapper``, so a missing regex
+    range or table entry fails here rather than hiding behind our own encoder.
     """
     payload = bytes(range(256))
     body = bytes.fromhex("4332504154585400") + b"\x01" + struct.pack(">I", len(payload)) + payload
-    text = "Document." + "\ufeff" + _selectors_from_spec(body)
+    text = "Document." + "\ufeff" + selectors(body)
 
     matches = find_wrappers(text)
 
@@ -169,13 +166,8 @@ def test_a_body_one_byte_short_of_the_header_is_refused_not_unpacked() -> None:
 
 def test_a_non_default_status_code_survives_a_process_boundary() -> None:
     """Pickling preserves a non-default C2PA status code."""
-    import pickle
-
-    from c2patxt.status import StatusCode
-
     original = MarkCorruptError("a duplicated label", 0, code=StatusCode.CLAIM_MULTIPLE)
     revived = pickle.loads(pickle.dumps(original))  # noqa: S301 -- our own object, not untrusted input
 
     assert revived.code is StatusCode.CLAIM_MULTIPLE, "the status code did not survive pickling"
     assert (revived.msg, revived.pos, revived.document_length) == ("a duplicated label", 0, None)
-    assert revived.code is not StatusCode.TEXT_CORRUPTED_WRAPPER
