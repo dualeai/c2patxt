@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding
 
-from c2patxt import verify
+from c2patxt import VerifyContext, verify
 from c2patxt.signing import Signer
 from c2patxt.status import StatusCode
 from c2patxt.trust import (
@@ -23,7 +23,7 @@ from c2patxt.trust import (
     load_anchors,
 )
 from c2patxt.verdict import Provenance
-from tests.conftest import build_certificate, eku_extension
+from tests.conftest import build_certificate, eku_extension, mark
 
 _PssHash = hashes.SHA224 | hashes.SHA256 | hashes.SHA384 | hashes.SHA512
 
@@ -33,12 +33,10 @@ def test_a_conformant_certificate_passes(signing_certificate: x509.Certificate) 
 
 
 def test_a_default_openssl_style_certificate_is_rejected(signing_key: Ed25519PrivateKey) -> None:
-    """THE case to catch: cA asserted and no EKU.
+    """cA asserted and no EKU: the shape a stock ``openssl req -x509`` certificate has.
 
-    A stock ``openssl req -x509`` certificate produces this shape. It yields
-    signingCredential.INVALID -- a hard reject where the manifest is not even Valid
-    -- rather than the signingCredential.untrusted a conformant self-signed credential
-    produces. The difference is the whole point of the check.
+    A profile violation makes the verdict INVALID, where a conformant self-signed
+    credential is VALID with ``signingCredential.untrusted``.
     """
     certificate = build_certificate(signing_key, conformant=False)
     with pytest.raises(ProfileError, match="must not assert cA"):
@@ -65,30 +63,6 @@ def test_any_extended_key_usage_is_rejected(signing_key: Ed25519PrivateKey) -> N
         check_claim_signing_profile(certificate)
 
 
-def test_the_claim_signing_eku_is_a_trust_input_not_a_profile_rule(signing_key: Ed25519PrivateKey) -> None:
-    """14.5.1.1 names no single required claim-signing EKU OID.
-
-    A leaf bearing the C2PA OID passes, and so does a leaf bearing an accepted legacy
-    purpose. Trust-anchor association by EKU belongs to 14.5.1.2 and the
-    ``TrustEvaluator`` seam. The profile still requires a present, non-empty EKU and
-    enforces ``anyExtendedKeyUsage`` and purpose-separation rules.
-    """
-    check_claim_signing_profile(_leaf(signing_key))
-    check_claim_signing_profile(_leaf(signing_key, extended_key_usage=("1.3.6.1.5.5.7.3.4",)))
-
-
-def test_unknown_ekus_do_not_cause_rejection(signing_key: Ed25519PrivateKey) -> None:
-    """14.5.1.1 says so explicitly. Over-strictness is a conformance bug too."""
-    from cryptography.x509.oid import ExtendedKeyUsageOID
-
-    certificate = _build(
-        signing_key,
-        ca=False,
-        ekus=[x509.ObjectIdentifier("1.3.6.1.4.1.62558.2.1"), ExtendedKeyUsageOID.EMAIL_PROTECTION],
-    )
-    check_claim_signing_profile(certificate)
-
-
 def test_key_cert_sign_is_rejected(signing_key: Ed25519PrivateKey) -> None:
     certificate = _build(
         signing_key, ca=False, ekus=[x509.ObjectIdentifier("1.3.6.1.4.1.62558.2.1")], key_cert_sign=True
@@ -98,14 +72,14 @@ def test_key_cert_sign_is_rejected(signing_key: Ed25519PrivateKey) -> None:
 
 
 def test_the_default_evaluator_trusts_nothing(signing_certificate: x509.Certificate) -> None:
-    """Not a stub: with no anchors bundled there is genuinely nothing to chain to."""
+    """``False`` even when the chain's own certificate is passed as an anchor."""
     evaluator = NoTrustEvaluator()
     assert isinstance(evaluator, TrustEvaluator)
     assert evaluator.is_trusted([signing_certificate], [signing_certificate]) is False
 
 
 def test_no_anchors_ship_by_default() -> None:
-    """The shipped default. Verification reaches Valid, never Trusted."""
+    """With no anchors, verification can reach Valid but not Trusted."""
     assert load_anchors() == []
 
 
@@ -122,24 +96,22 @@ def test_an_explicit_empty_bundle_means_no_anchors() -> None:
     assert load_anchors(b"   \n  ") == []
 
 
+@pytest.mark.parametrize("value", ["bundle", "/nonexistent/missing.pem", "not-a-path-at-all"])
 def test_the_environment_cannot_supply_anchors(
-    signing_certificate: x509.Certificate, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    signing_certificate: x509.Certificate, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
-    """Trust anchors come only from ``VerifyContext``, never the environment."""
-    bundle = tmp_path / "anchors.pem"
-    bundle.write_bytes(signing_certificate.public_bytes(Encoding.PEM))
-    monkeypatch.setenv("C2PATXT_TRUST_ANCHORS", str(bundle))
+    """Trust anchors come only from ``VerifyContext(anchors_pem=...)``, never the environment.
+
+    ``bundle`` points the variable at a real PEM file; the other values are hostile.
+    """
+    if value == "bundle":
+        bundle = tmp_path / "anchors.pem"
+        bundle.write_bytes(signing_certificate.public_bytes(Encoding.PEM))
+        value = str(bundle)
+    monkeypatch.setenv("C2PATXT_TRUST_ANCHORS", value)
 
     assert load_anchors() == []
-
-
-def test_a_hostile_anchors_variable_cannot_break_verification(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Hostile ambient values do not enter the public trust path."""
-    for value in ("/nonexistent/missing.pem", "not-a-path-at-all"):
-        monkeypatch.setenv("C2PATXT_TRUST_ANCHORS", value)
-        assert load_anchors() == []
+    assert VerifyContext().anchors == ()
 
 
 def _build(
@@ -165,9 +137,7 @@ def _build(
         .subject_name(name)
         .issuer_name(name)
         .public_key(key.public_key())
-        # Pinned, like conftest's. A random serial makes every certificate in a run
-        # differ, which is exactly the seed that turned the fixpoint's build count
-        # into an intermittent failure. Nothing here compares serials.
+        # Pinned, like conftest's, so certificates are byte-stable across runs.
         .serial_number(0xC2A7E47_7A057)
         .not_valid_before(datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc))
         .not_valid_after(datetime.datetime(2046, 1, 1, tzinfo=datetime.timezone.utc))
@@ -221,7 +191,7 @@ def _leaf(signing_key: Ed25519PrivateKey, **kwargs: object) -> x509.Certificate:
 
 def test_the_key_usage_extension_must_be_present(signing_key: Ed25519PrivateKey) -> None:
     """14.5.1.1 requires a Key Usage extension."""
-    certificate = _leaf(signing_key, key_usage=None)
+    certificate = _leaf(signing_key, key_usage=False)
     with pytest.raises(ProfileError, match="Key Usage extension"):
         check_claim_signing_profile(certificate)
 
@@ -264,13 +234,8 @@ def test_a_claim_signing_certificate_may_not_also_sign_timestamps_or_ocsp(
     certificate being authorized for no more than one of the three purposes listed in
     this section: C2PA signing, time-stamp signing, or OCSP response signing."
 
-    ``check_claim_signing_profile``'s docstring said these rules "govern certificate
-    roles we never validate" and skipped them. THAT READING WAS BACKWARDS. The rule
-    does not ask us to validate a time-stamping certificate; it constrains the
-    claim-signing certificate IN OUR HANDS, and the certificate in our hands is
-    exactly the one we are obliged to check. A credential that can both sign claims
-    and mint the time-stamps attesting to when those claims were signed is the
-    separation-of-duties failure the clause exists to prevent.
+    The rule applies to the claim-signing certificate itself: one credential must not
+    both sign claims and sign the time-stamps for them.
     """
     certificate = _leaf(signing_key, extra_ekus=(purpose,))
     with pytest.raises(ProfileError, match="exactly one"):
@@ -278,13 +243,10 @@ def test_a_claim_signing_certificate_may_not_also_sign_timestamps_or_ocsp(
 
 
 def test_an_unrelated_extra_eku_is_still_accepted(signing_key: Ed25519PrivateKey) -> None:
-    """The other half of the same clause, and the reason the check above is narrow.
-
-    14.5.1.1: "the presence of any EKUs not mentioned in this profile and not in the
+    """14.5.1.1: "the presence of any EKUs not mentioned in this profile and not in the
     list of EKUs in the configuration store shall not cause the certificate to be
     rejected."
 
-    Over-strictness is as much a conformance bug as under-strictness.
     ``emailProtection`` is unrelated to all three C2PA purposes and must pass.
     """
     check_claim_signing_profile(_leaf(signing_key, extra_ekus=("1.3.6.1.5.5.7.3.4",)))
@@ -293,18 +255,12 @@ def test_an_unrelated_extra_eku_is_still_accepted(signing_key: Ed25519PrivateKey
 def test_the_certificate_version_must_be_v3(signing_certificate: x509.Certificate) -> None:
     """14.5.1.1: "Version shall be v3 as per RFC 5280, section 4.1.2.1."
 
-    ``cryptography``'s builder always emits v3, so v1 has to be produced by editing
-    the DER -- and v1 is the one case that CANNOT be produced by an in-place byte
-    swap. v1 is the field's DEFAULT, DER forbids encoding a default, so ``02 01 00``
-    is not merely wrong but unparseable (``rust-asn1`` rejects it with ``ParseError {
-    kind: EncodedDefault }``). v2 is no better: it encodes legally, but
-    ``cryptography``'s ``Version`` enum has only v1 and v3 and raises ``InvalidVersion``
-    before our code sees it.
-
-    So the ``[0] EXPLICIT`` element is REMOVED and both enclosing SEQUENCE lengths are
-    re-encoded, which is what a genuine v1 certificate looks like. The signature no
-    longer verifies over the shortened bytes, which does not matter: profile checking
-    is structural and runs before any chain is built.
+    ``cryptography``'s builder always emits v3, so the test edits the DER. An in-place
+    edit cannot make v1: v1 is the field's DEFAULT, DER forbids encoding a default, and
+    ``cryptography`` refuses ``02 01 00``. It also refuses v2. So the test removes the
+    ``[0] EXPLICIT`` version element and re-encodes both enclosing SEQUENCE lengths,
+    which is what a v1 certificate looks like. The signature no longer verifies; the
+    profile check does not read it.
     """
     version_field = b"\xa0\x03\x02\x01\x02"
     der = signing_certificate.public_bytes(Encoding.DER)
@@ -325,9 +281,8 @@ def test_the_certificate_version_must_be_v3(signing_certificate: x509.Certificat
 def _der_contents(encoded: bytes, offset: int) -> tuple[int, int]:
     """``(contents_start, element_end)`` for the DER element at ``offset``.
 
-    Deliberately a SECOND implementation, not an import of ``trust._der_contents``.
-    Checking a parser against itself proves only that it is self-consistent, and these
-    tests exist to hold that parser to the encoding rather than to its own habits.
+    A second implementation, not an import of ``trust._der_contents``: the tests that
+    edit DER with it must not share a bug with the parser they test.
     """
     length_start = offset + 2
     first = encoded[offset + 1]
@@ -357,11 +312,8 @@ def test_the_authority_key_identifier_is_required_only_when_not_self_signed(
     """14.5.1.1: "The Authority Key Identifier extension shall be present in any
     certificate that is not self-signed, as per RFC 5280, section 4.2.1.1."
 
-    BOTH DIRECTIONS MATTER. Our own test credential is self-signed and carries no AKI,
-    so a check that simply required the extension would reject the package's own
-    fixture -- and, more to the point, would reject the self-signed credential C2PA
-    expects to reach ``signingCredential.untrusted`` rather than
-    ``signingCredential.invalid``.
+    Both directions: a self-signed leaf without AKI passes, so a self-signed
+    credential stays VALID with ``signingCredential.untrusted``.
 
     Equal issuer and subject names make a certificate self-issued, not self-signed.
     The signature must also verify under its own subject key before AKI may be absent.
@@ -544,23 +496,18 @@ def test_the_signature_algorithm_must_be_one_the_profile_lists(signing_certifica
     """14.5.1.1 lists eight permitted values for "the algorithm field of the
     signatureAlgorithm field": three ECDSA, three PKCS#1 v1.5, RSASSA-PSS, and Ed25519.
 
-    THIS IS THE ISSUER'S SIGNATURE, NOT THE CLAIM'S. 13.2.1 governs the latter; this
-    restricts the algorithm the CERTIFICATE was signed with by its issuer, which is a
-    different signature made by a different key.
-    A certificate signed with SHA-1 tells us about the issuer's practices no matter how
-    strong the subject key is.
+    This is the issuer's signature on the certificate, not the claim signature that
+    13.2.1 governs.
 
-    THE CASE EXERCISED IS Ed448, and it is chosen to make the point that this is an
-    ALLOWLIST rather than a weak-algorithm blocklist. Ed448 is stronger than Ed25519
-    and the profile still does not list it, so it must be refused -- a check written as
-    "reject SHA-1 and MD5" would pass this certificate and be wrong. It is also the
-    only substitution available byte-for-byte: 1.3.101.113 encodes as ``2B 65 71``
-    against Ed25519's ``2B 65 70``, so the edit disturbs no length header.
+    The case is Ed448 because the rule is an allowlist, not a weak-algorithm
+    blocklist: a check written as "reject SHA-1 and MD5" passes Ed448 and is wrong.
+    1.3.101.113 encodes as ``2B 65 71`` against Ed25519's ``2B 65 70``, so the edit
+    changes no length.
 
-    The FIRST and LAST occurrences are rewritten -- ``TBSCertificate.signature`` and
-    the outer ``signatureAlgorithm``, which RFC 5280 requires to agree. The middle one
-    is left alone: it is the SubjectPublicKeyInfo algorithm, and rewriting it would
-    relabel a 32-byte Ed25519 key as Ed448 and fail to parse at all.
+    The first and last occurrences are rewritten: ``TBSCertificate.signature`` and the
+    outer ``signatureAlgorithm``, which RFC 5280 requires to agree. The middle one is
+    the SubjectPublicKeyInfo algorithm; rewriting it would label a 32-byte Ed25519 key
+    as Ed448, which does not parse.
     """
     from cryptography.x509.oid import SignatureAlgorithmOID
 
@@ -784,9 +731,8 @@ def test_basic_constraints_may_be_absent_entirely(signing_key: Ed25519PrivateKey
     """14.5.1.1 gates the EKU requirement on "any certificate where the Basic
     Constraints extension is ABSENT or the cA boolean is not asserted".
 
-    Absent is one of the two legal ways of not being a CA, and treating it as a
-    rejection would refuse a conforming leaf. This is the branch that reads the
-    extension and, not finding it, concludes ``is_ca = False``.
+    Absent is one of the two legal ways of not being a CA, so a leaf without the
+    extension conforms.
     """
     check_claim_signing_profile(_leaf(signing_key, basic_constraints=False))
 
@@ -797,13 +743,9 @@ def test_an_unparseable_extension_set_is_a_profile_violation_not_a_crash(signing
     empty one is illegal to READ. The fixture writes its DER directly
     (``conftest.eku_extension``): cryptography 51 also refuses to BUILD one.
 
-    ``cryptography`` parses extensions LAZILY, so one malformed extension poisons the
-    whole set: the first ``get_extension_for_class`` raises whichever extension it asks
-    for. ``check_claim_signing_profile`` must translate that dependency failure to
-    ``ProfileError``.
-
-    ``signingCredential.invalid`` is the honest answer: a credential we cannot parse is
-    one we cannot accept, and the profile is exactly what it fails.
+    ``cryptography`` parses extensions lazily, so one malformed extension makes every
+    ``get_extension_for_class`` call raise, whichever extension it asks for.
+    ``check_claim_signing_profile`` must turn that into ``ProfileError``.
     """
     certificate = _leaf(signing_key, extended_key_usage=())
 
@@ -828,47 +770,36 @@ def test_a_leaf_without_claim_signing_still_satisfies_the_profile(
     timeStamping/OCSPSigning exclusivity rule, and "the presence of any EKUs not
     mentioned in this profile ... shall not cause the certificate to be rejected".
 
-    WE DEMANDED ``c2pa-kp-claimSigning`` AND CITED 14.4.1 FOR IT. That clause is
-    addressed to validators, about their own configuration -- "For each accepted EKU
-    value, a list of trust anchor configurations" -- and it explicitly anticipates
-    others: a validator "should allow a user to configure additional trust anchor
-    configurations for that EKU **and/or for other EKUs** (e.g., `id-kp-emailProtection`
-    ... or `id-kp-documentSigning`)".
+    14.4.1 is about a validator's own trust configuration, "For each accepted EKU
+    value, a list of trust anchor configurations", and names other EKUs: a validator
+    "should allow a user to configure additional trust anchor configurations for that
+    EKU **and/or for other EKUs** (e.g., `id-kp-emailProtection` ... or
+    `id-kp-documentSigning`)". The same paragraph: "Previous versions of this
+    specification required the presence of `id-kp-emailProtection` or
+    `id-kp-documentSigning` EKUs, so including at least one of those two EKUs in a
+    signer's certificate ... can improve compatibility with older validators."
+    Credentials older than ``c2pa-kp-claimSigning`` (2.2) carry only those.
 
-    THE INSTALLED BASE IS THE POINT, and the specification says so in the same paragraph:
-    "Previous versions of this specification required the presence of
-    `id-kp-emailProtection` or `id-kp-documentSigning` EKUs, so including at least one of
-    those two EKUs in a signer's certificate ... can improve compatibility with older
-    validators." `c2pa-kp-claimSigning` is new at 2.2. Older credentials may therefore
-    carry one or both of the former EKUs without the new OID; rejecting those
-    credentials as ``signingCredential.invalid`` would make the manifest not Valid.
-
-    The decisive argument is our own configuration rather than the wording. 14.5.1.2
-    requires "at least one of the EKUs **for which the validator has an associated list
-    of trust anchors**", and we ship none, so our accepted-EKU list is empty and the EKU
-    question decides nothing about validity. It is a trust question, and the honest
-    answer for a credential we cannot anchor is ``untrusted``.
+    14.5.1.2 requires "at least one of the EKUs **for which the validator has an
+    associated list of trust anchors**". We ship no anchors, so the EKU decides trust,
+    not validity: such a credential is ``untrusted``, not ``invalid``.
     """
     check_claim_signing_profile(_leaf(signing_key, extended_key_usage=ekus))
 
 
 def test_a_leaf_without_claim_signing_verifies_as_valid_but_untrusted(signing_key: Ed25519PrivateKey) -> None:
-    """The end-to-end consequence, which is the whole reason the profile change matters.
+    """The end-to-end form: a leaf with only a pre-2.2 EKU verifies as C2PA *Valid*.
 
-    A certificate carrying only the pre-2.2 EKUs must reach C2PA state *Valid* with
-    ``signingCredential.untrusted`` -- not ``signingCredential.invalid``. The difference
-    is whether a third party's mark is readable at all.
+    Its one failure code is ``signingCredential.untrusted``, not
+    ``signingCredential.invalid``.
     """
-    from tests.conftest import build_certificate, mark
-
     certificate = build_certificate(signing_key, extended_key_usage=("1.3.6.1.5.5.7.3.4",))
     signer = Signer(private_key=signing_key, certificates=(certificate,))
 
     verdict = verify(mark("Hello world.", signer))
 
-    assert verdict.state is Provenance.VALID
-    assert StatusCode.SIGNING_CREDENTIAL_UNTRUSTED in verdict.codes()
-    assert StatusCode.SIGNING_CREDENTIAL_INVALID not in verdict.codes()
+    codes = [status.code for status in verdict.failure]
+    assert (verdict.state, codes) == (Provenance.VALID, [StatusCode.SIGNING_CREDENTIAL_UNTRUSTED])
 
 
 @pytest.mark.parametrize(

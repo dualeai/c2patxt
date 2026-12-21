@@ -1,19 +1,16 @@
 # pyright: reportPrivateUsage=false
-# Reaches _claim_malformed and _reparse directly: these are the units that decide
-# rejection, and testing them only through verify() would hide which rule fired.
+# Reaches private units directly: the _verify and _extract helpers decide rejection,
+# and testing them only through verify() would hide which rule fired.
 """Text that must NOT be reported as marked, and marks that must fail correctly.
 
-NOT REPORTING A MARK IS A SECURITY PROPERTY, NOT POLITENESS.
-------------------------------------------------------------
-If a stray magic-looking run could invalidate a genuine wrapper elsewhere in the same
-document, then anyone able to APPEND text -- a comment, a quoted reply, a signature
-block -- could destroy the provenance of text they did not write. Denial of service
-against a compliance artefact is still a denial of service. So detection has to be
-precise in both directions: no false positives, and no false positive that takes a
-true positive down with it.
+Detection is a security property. If a stray magic-looking run could hide or
+invalidate a genuine wrapper in the same document, anyone able to add text -- a
+quoted reply, a signature block -- could destroy the provenance of text they did not
+write. So detection must be precise both ways: no false positive, and no false
+positive that takes a true positive down with it.
 
-The rejection half uses attack-shaped inputs and asserts the exact boundary each case
-must defend.
+The rejection half uses attack-shaped inputs and asserts the exact code each case
+must produce.
 """
 
 from __future__ import annotations
@@ -43,7 +40,7 @@ from c2patxt._cbor import CborValue
 
 # The decoder owns the MAX_SELECTOR_RUN bound, so the test for that bound has to reach
 # for it; find_wrappers only ever sees runs that happen to carry a plausible header.
-from c2patxt._locate import _decode_run  # pyright: ignore[reportPrivateUsage] -- the unit that owns the cap
+from c2patxt._locate import _decode_run
 from c2patxt.constants import (
     MAGIC,
     MARKER,
@@ -53,22 +50,8 @@ from c2patxt.constants import (
     VS_LOW_BASE,
 )
 from c2patxt.signing import Signer
+from tests._a8 import selectors
 from tests.conftest import EMPTY_SEQUENCE_DER, build_certificate, mark
-
-
-@pytest.fixture(scope="session")
-def signer(signing_key: Ed25519PrivateKey, signing_certificate: x509.Certificate) -> Signer:
-    return Signer(private_key=signing_key, certificates=(signing_certificate,))
-
-
-def _selectors(payload: bytes) -> str:
-    """Encode bytes as variation selectors by hand, per A.8.3.1.
-
-    The literal bases make this hostile-input builder independent of the codec under
-    test, matching the formula used by the A.8 vector tests.
-    """
-    return "".join(chr(0xFE00 + b) if b < 0x10 else chr(0xE0100 + b - 0x10) for b in payload)
-
 
 # --------------------------------------------------------------------------------
 # Text with no mark at all
@@ -87,39 +70,37 @@ def _selectors(payload: bytes) -> str:
     ],
 )
 def test_plain_text_reports_no_mark(text: str) -> None:
-    """The overwhelmingly common case. UNMARKED is an absence, not a finding."""
+    """The common case. UNMARKED is an absence, not a finding."""
     assert locate(text) is None
     assert extract(text) is None
     assert verify(text).state is Provenance.UNMARKED
 
 
 def test_a_leading_utf8_bom_is_not_a_mark() -> None:
-    """U+FEFF as a byte-order mark is ubiquitous and means nothing here.
+    """U+FEFF as a byte-order mark is common and means nothing here.
 
-    A.8.4.2 keys detection on U+FEFF, so every Windows-authored text file is a
-    candidate. Treating a bare BOM as a corrupt mark would make the library raise on
-    a large fraction of the world's text files.
+    A.8.4.2 keys detection on U+FEFF, so every text file saved with a byte-order mark
+    is a candidate. Treating a bare BOM as a corrupt mark would make ``locate`` raise
+    on each of them.
     """
-    assert locate("﻿Ordinary text saved by a Windows editor.") is None
-    assert verify("﻿Ordinary text saved by a Windows editor.").state is Provenance.UNMARKED
+    assert locate("\ufeffOrdinary text saved by a Windows editor.") is None
+    assert verify("\ufeffOrdinary text saved by a Windows editor.").state is Provenance.UNMARKED
 
 
 def test_emoji_variation_selectors_are_not_a_mark() -> None:
-    """U+FE0F is how emoji presentation is requested; it is EVERYWHERE.
+    """U+FE0F requests emoji presentation and is common in ordinary text.
 
-    These are genuine, legitimate variation selectors in ordinary content. Reading
-    them as a wrapper would make the library see marks in every emoji-bearing
-    message on the internet.
+    Reading it as a wrapper would report a mark in every message with such an emoji.
     """
-    for text in ("❤️ and ✔️", "👨‍👩‍👧‍👦 family", "1️⃣2️⃣3️⃣"):
+    for text in ("❤\ufe0f and ✔\ufe0f", "👨\u200d👩\u200d👧\u200d👦 family", "1\ufe0f\u20e32\ufe0f\u20e33\ufe0f\u20e3"):
         assert locate(text) is None
         assert verify(text).state is Provenance.UNMARKED
 
 
 def test_a_marker_with_no_selector_run_is_not_a_mark() -> None:
     """U+FEFF alone, mid-text, with nothing following it."""
-    assert locate("before﻿after") is None
-    assert verify("before﻿after").state is Provenance.UNMARKED
+    assert locate("before\ufeffafter") is None
+    assert verify("before\ufeffafter").state is Provenance.UNMARKED
 
 
 @pytest.mark.parametrize("count", [1, 4, 7])
@@ -136,7 +117,7 @@ def test_a_run_that_does_not_spell_the_magic_is_not_a_mark() -> None:
     """Eight selectors, wrong bytes. The magic number is the whole discriminator."""
     wrong = bytes(b ^ 0xFF for b in MAGIC)
     assert wrong != MAGIC
-    assert locate(MARKER + _selectors(wrong + b"\x00" * 8)) is None
+    assert locate(MARKER + selectors(wrong + b"\x00" * 8)) is None
 
 
 # --------------------------------------------------------------------------------
@@ -153,41 +134,51 @@ def test_a_garbage_run_before_a_valid_wrapper_does_not_hide_it(signer: Signer) -
     dangerous outcome: "no claim was made" invites no investigation, while "the claim
     does not match" does.
 
-    The mark is correctly INVALID here, because prepending shifts every byte offset
-    and the hard binding exists to catch exactly that. What must not happen is the
-    mark vanishing.
+    The mark is INVALID: prepending shifts every byte offset, so the exclusion no
+    longer names the located wrapper. What must not happen is the mark vanishing.
     """
-    decoy = MARKER + _selectors(b"NOT-C2PA" + b"\x00" * 16)
+    decoy = MARKER + selectors(b"NOT-C2PA" + b"\x00" * 16)
     tampered = decoy + mark("Hello world.", signer)
 
-    assert locate(tampered) is not None
+    span = locate(tampered)
+    assert span is not None
+    assert span.utf8_start == len((decoy + "Hello world.").encode("utf-8"))
     verdict = verify(tampered)
-    assert verdict.state is Provenance.INVALID
-    assert verdict.state is not Provenance.UNMARKED
+    codes = [status.code for status in verdict.failure]
+    assert (verdict.state, codes) == (
+        Provenance.INVALID,
+        [StatusCode.DATA_HASH_MALFORMED, StatusCode.SIGNING_CREDENTIAL_UNTRUSTED],
+    )
 
 
 def test_a_bom_before_a_valid_wrapper_does_not_hide_it(signer: Signer) -> None:
-    """Same property, with the single most likely real-world decoy."""
+    """Same property, with the likeliest real-world decoy."""
     tampered = "\ufeff" + mark("Hello world.", signer)
-    assert locate(tampered) is not None
-    assert verify(tampered).state is Provenance.INVALID
+
+    span = locate(tampered)
+    assert span is not None
+    assert span.utf8_start == len("\ufeffHello world.".encode())
+    verdict = verify(tampered)
+    codes = [status.code for status in verdict.failure]
+    assert (verdict.state, codes) == (
+        Provenance.INVALID,
+        [StatusCode.DATA_HASH_MALFORMED, StatusCode.SIGNING_CREDENTIAL_UNTRUSTED],
+    )
 
 
-def test_a_decoy_after_the_text_leaves_the_mark_verifiable(signer: Signer) -> None:
-    """The case where the decoy costs nothing: it is INSIDE the covered text.
+def test_a_decoy_inside_the_text_leaves_the_mark_verifiable(signer: Signer) -> None:
+    """The positive control for the two tests above.
 
     Here the decoy is part of the document at signing time, so the offsets are
-    correct and the mark still verifies. This is the positive half of the pair --
-    without it, the test above would pass just as well if detection were broken and
-    everything came back INVALID.
+    correct and the mark still verifies.
     """
-    decoy = MARKER + _selectors(b"NOT-C2PA" + b"\x00" * 16)
+    decoy = MARKER + selectors(b"NOT-C2PA" + b"\x00" * 16)
     assert verify(mark("Hello " + decoy + " world.", signer)).state is Provenance.VALID
 
 
 def test_emoji_in_the_marked_text_do_not_destroy_the_mark(signer: Signer) -> None:
     """Legitimate variation selectors INSIDE the covered text, not before it."""
-    assert verify(mark("Report ✔️ complete 👍🏽", signer)).state is Provenance.VALID
+    assert verify(mark("Report ✔\ufe0f complete 👍🏽", signer)).state is Provenance.VALID
 
 
 # --------------------------------------------------------------------------------
@@ -198,16 +189,14 @@ def test_emoji_in_the_marked_text_do_not_destroy_the_mark(signer: Signer) -> Non
 def test_a_length_that_overruns_the_run_is_corrupt_not_a_crash() -> None:
     """ATTACK: declare a huge manifestLength against a short run.
 
-    The classic length-prefix attack. It must be caught by bounds-checking BEFORE
-    the slice, not by an IndexError or a MemoryError.
+    It must be caught by bounds-checking BEFORE the slice, not by an IndexError or a
+    MemoryError.
     """
     header = MAGIC + b"\x01" + (0xFFFF).to_bytes(4, "big")
     with pytest.raises(MarkCorruptError, match="manifestLength") as caught:
-        locate(MARKER + _selectors(header + b"\x00" * 4))
-    # NOT a bare raises. Every wrapper defect here raises the same type, so without a
-    # discriminator the version check answering for the length check -- or the reverse --
-    # is invisible, and a mutation that swapped them would survive. The neighbouring
-    # docstring in this file explains at length why that matters; this applies it.
+        locate(MARKER + selectors(header + b"\x00" * 4))
+    # The message names the field that failed; the code is 15.12.1.3.2's for a
+    # wrapper with an invalid manifest length.
     assert caught.value.code is StatusCode.TEXT_CORRUPTED_WRAPPER
 
 
@@ -223,7 +212,7 @@ def test_a_declared_length_above_the_cap_is_refused_before_payload_acceptance() 
     # available-bytes check, determines the error.
     payload = b"\x00" * (MAX_MANIFEST_LENGTH + 8)
     with pytest.raises(MarkCorruptError, match=r"exceeds the \d+-byte limit"):
-        locate(MARKER + _selectors(header + payload))
+        locate(MARKER + selectors(header + payload))
 
 
 def test_an_unsupported_wrapper_version_is_corrupt() -> None:
@@ -234,7 +223,7 @@ def test_an_unsupported_wrapper_version_is_corrupt() -> None:
     """
     header = MAGIC + b"\x02" + (4).to_bytes(4, "big")
     with pytest.raises(MarkCorruptError, match="version 2") as caught:
-        locate(MARKER + _selectors(header + b"\x00" * 4))
+        locate(MARKER + selectors(header + b"\x00" * 4))
     # "version 2" specifically: the length is valid here, so a length check answering
     # instead would be a wrong diagnosis with the right verdict.
     assert caught.value.code is StatusCode.TEXT_CORRUPTED_WRAPPER
@@ -252,16 +241,15 @@ def test_an_unbounded_selector_run_is_capped() -> None:
 
 
 def test_a_truncated_wrapper_reports_a_specification_code(signer: Signer) -> None:
-    """Truncation is the commonest real corruption: a copy-paste that clipped the end.
+    """Truncation, as from a copy-paste that clipped the end.
 
     verify() must report it as a status code rather than raising, because a caller
     handling a stream of untrusted documents cannot wrap every one in a try.
     """
     verdict = verify(mark("Hello world.", signer)[:-300])
-    assert verdict.state is Provenance.INVALID
-    # The specific code, since the test is named for it: 15.12.1.3.2's, for a wrapper
-    # whose declared manifestLength runs past what the run actually carries.
-    assert StatusCode.TEXT_CORRUPTED_WRAPPER in verdict.codes()
+    # 15.12.1.3.2's code: the declared manifestLength runs past the selectors present.
+    codes = [status.code for status in verdict.failure]
+    assert (verdict.state, codes) == (Provenance.INVALID, [StatusCode.TEXT_CORRUPTED_WRAPPER])
 
 
 def test_a_wrapper_whose_manifest_is_garbage_is_corrupt() -> None:
@@ -273,20 +261,11 @@ def test_a_wrapper_whose_manifest_is_garbage_is_corrupt() -> None:
     payload = b"\x00" * 64
     header = MAGIC + b"\x01" + len(payload).to_bytes(4, "big")
     with pytest.raises(MarkCorruptError, match="jumb superbox") as caught:
-        extract("text" + MARKER + _selectors(header + payload))
+        extract("text" + MARKER + selectors(header + payload))
 
-    # THE MESSAGE DISCRIMINATES; THE CODE DOES NOT, AND THAT IS A KNOWN COMPROMISE. The
-    # wrapper here is intact -- magic, version and length all check out -- and it is the
-    # JUMBF layer that fails, so manifest.text.corruptedWrapper is not a precise
-    # description. 15.12.1.3.2 defines it for a wrapper with an "invalid version,
-    # algorithm, or manifest length", none of which applies.
-    #
-    # It stands because the specification names no code for "the manifest store is not
-    # parseable JUMBF": the codes below this level all presuppose a store that parsed
-    # (claim.missing, claim.cbor.invalid, assertion.cbor.invalid). Inventing one, or
-    # borrowing general.error, would be a wire-visible choice on no clause at all -- so
-    # the fallback is asserted here as the deliberate fallback it is, and the MESSAGE
-    # carries the diagnosis a reader needs. Recorded in docs/open-questions.md.
+    # 15.12.1.3.2 defines this code for an "invalid version, algorithm, or manifest
+    # length", not for bytes that are not JUMBF. No code fits better, so the message
+    # carries the diagnosis. See docs/open-questions.md.
     assert caught.value.code is StatusCode.TEXT_CORRUPTED_WRAPPER
 
 
@@ -301,8 +280,11 @@ def test_a_shifted_second_wrapper_is_covered_by_the_selected_binding(signer: Sig
     second = mark("Document two.", signer)
     verdict = verify(first + second[second.index(MARKER) :])
 
-    assert verdict.state is Provenance.INVALID
-    assert StatusCode.DATA_HASH_MISMATCH in verdict.codes()
+    codes = [status.code for status in verdict.failure]
+    assert (verdict.state, codes) == (
+        Provenance.INVALID,
+        [StatusCode.DATA_HASH_MISMATCH, StatusCode.SIGNING_CREDENTIAL_UNTRUSTED],
+    )
 
 
 def test_appending_after_the_wrapper_cannot_extend_the_exclusion(signer: Signer) -> None:
@@ -314,8 +296,11 @@ def test_appending_after_the_wrapper_cannot_extend_the_exclusion(signer: Signer)
     part of the hashed text.
     """
     verdict = verify(mark("The contract is void.", signer) + " Just kidding.")
-    assert verdict.state is Provenance.INVALID
-    assert StatusCode.DATA_HASH_MISMATCH in verdict.codes()
+    codes = [status.code for status in verdict.failure]
+    assert (verdict.state, codes) == (
+        Provenance.INVALID,
+        [StatusCode.DATA_HASH_MISMATCH, StatusCode.SIGNING_CREDENTIAL_UNTRUSTED],
+    )
 
 
 def test_prepending_before_the_text_is_caught(signer: Signer) -> None:
@@ -325,22 +310,22 @@ def test_prepending_before_the_text_is_caught(signer: Signer) -> None:
     wrapper -- which is the more precise diagnosis.
     """
     verdict = verify("Editor's note: " + mark("The contract is void.", signer))
-    assert verdict.state is Provenance.INVALID
-    assert StatusCode.DATA_HASH_MALFORMED in verdict.codes()
+    codes = [status.code for status in verdict.failure]
+    assert (verdict.state, codes) == (
+        Provenance.INVALID,
+        [StatusCode.DATA_HASH_MALFORMED, StatusCode.SIGNING_CREDENTIAL_UNTRUSTED],
+    )
 
 
 @pytest.mark.parametrize("bad", ["\ud800", "\udfff", "a\ud800b"])
 def test_a_lone_surrogate_raises_our_own_error_not_a_codec_error(bad: str) -> None:
     """ATTACK: post a lone surrogate to a verification endpoint.
 
-    Python's str happily holds unpaired surrogates -- they arrive from
-    surrogateescape decoding, os.fsdecode, and JSON escapes -- but UTF-8 cannot
-    represent them, and every offset in this format is a UTF-8 byte offset.
-
-    Before the guard, this surfaced as a bare UnicodeEncodeError from deep inside the
-    scan, which an endpoint catching only C2paTextError -- what the documentation
-    tells integrators to catch -- would not handle. It only fired when a U+FEFF
-    followed the surrogate, so it was attacker-triggerable rather than obvious.
+    A Python str can hold unpaired surrogates -- from surrogateescape decoding,
+    os.fsdecode and JSON escapes -- but UTF-8 cannot encode them, and every offset in
+    this format is a UTF-8 byte offset. The error must be ours: integrators are told to
+    catch ``C2paTextError``. Each input puts U+FEFF after the surrogate, so a scan
+    would start there; the guard must fire first.
     """
     with pytest.raises(UnencodableTextError):
         verify(bad + MARKER + "x")
@@ -423,7 +408,7 @@ def test_two_boxes_sharing_a_label_are_rejected(signer: Signer, depth: int) -> N
         assert caught.value.code is StatusCode.GENERAL_ERROR
 
 
-def test_a_claim_whose_cbor_is_invalid_reports_the_cbor_code() -> None:
+def test_a_claim_whose_cbor_is_invalid_reports_the_cbor_code(signer: Signer) -> None:
     """C2PA 15.6.2: "If the content of the claim is not well-formed CBOR, the claim
     shall be rejected with a failure code of claim.cbor.invalid." The wrapper itself
     remains structurally intact.
@@ -433,7 +418,6 @@ def test_a_claim_whose_cbor_is_invalid_reports_the_cbor_code() -> None:
     from c2patxt._jumbf import DescriptionBox, JumbfBox, parse_superbox
     from c2patxt.manifest import LABEL_CLAIM, UUID_CLAIM
 
-    signer = _local_signer()
     original = extract(mark("Hello world.", signer))
     assert original is not None
 
@@ -470,65 +454,30 @@ def test_a_claim_whose_cbor_is_invalid_reports_the_cbor_code() -> None:
     assert excinfo.value.code is StatusCode.CLAIM_CBOR_INVALID
 
 
-def test_an_assertion_link_outside_the_manifest_has_its_own_code() -> None:
-    """C2PA 15.10.3.1 gives TWO codes for two conditions:
-
-        "If the URI does not refer to a location within the same C2PA Manifest (a
-        self#jumbf location), the claim shall be rejected with a failure code of
-        assertion.outsideManifest. If the URI cannot be resolved and the data
-        retrieved, the claim shall be rejected with a failure code of
-        assertion.missing."
-
-    We collapsed both into assertion.missing, which tells a caller their assertion is
-    absent when in fact the claim pointed somewhere we will never follow.
-    """
-    from c2patxt._verify import _link_status
-
-    manifest = extract(mark("Hello world.", _local_signer()))
-    assert manifest is not None
-
-    outside: dict[str, CborValue] = {"url": "https://evil.example/assertion", "alg": "sha256", "hash": b"\x00" * 32}
-    code, label = _link_status(outside, manifest, {})
-    assert label is None
-    assert code is StatusCode.ASSERTION_OUTSIDE_MANIFEST
-
-
-def _local_signer() -> Signer:
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
-    key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
-    return Signer(private_key=key, certificates=(build_certificate(key),))
-
-
 @pytest.mark.parametrize(
-    ("label", "requestable"),
-    [("a/b", True), ("a#b", True), ("a\x00b", True), (None, True)],
+    "label",
+    ["a/b", "a#b", "a\x00b", None],
     ids=["slash", "hash", "nul", "requestable-without-label"],
 )
-def test_a_bad_description_box_raises_our_own_error_type(label: str | None, requestable: bool) -> None:
-    """DescriptionBox validation raised a BARE ValueError, which escaped every catch.
+def test_a_bad_description_box_raises_our_own_error_type(label: str | None) -> None:
+    """A bad requestable description box raises ``JumbfError``, not a bare ``ValueError``.
 
-    ``parse_manifest_store`` catches ``(JumbfError, CborDecodeError)``. Both subclass
-    ValueError, but a bare ValueError is an instance of NEITHER, so a forbidden label
-    character in attacker-supplied manifest bytes propagated straight out of
-    ``verify()`` -- which documents that it never raises for corrupt or invalid marks.
-
-    A parser raising the stdlib's generic error rather than its own is the anomaly;
-    ``_jumbf`` already has ``JumbfError``.
+    ``parse_manifest_store`` catches ``(JumbfError, CborDecodeError)``. A bare
+    ``ValueError`` is neither, so it would escape ``verify()``, which never raises for
+    a corrupt or invalid mark.
     """
     from c2patxt import _jumbf
     from c2patxt._jumbf import DescriptionBox, JumbfError
 
     with pytest.raises(JumbfError):
-        DescriptionBox(uuid=_jumbf.UUID_CBOR, label=label, requestable=requestable)
+        DescriptionBox(uuid=_jumbf.UUID_CBOR, label=label, requestable=True)
 
 
 def test_verify_returns_a_verdict_for_a_forbidden_label_in_the_manifest() -> None:
-    """The end-to-end form of the above: crafted bytes, not a direct constructor call.
+    """The end-to-end form of the above, from crafted bytes.
 
-    Reachable by anyone who can put text in front of a verifier, so an uncaught
-    exception here is a denial of service on any endpoint catching only
-    ``C2paTextError`` -- which is what the documentation tells integrators to catch.
+    An uncaught exception here would be a denial of service on any endpoint that
+    catches only ``C2paTextError``, as integrators are told to.
     """
     from c2patxt import _jumbf
     from c2patxt._selectors import build_wrapper
@@ -541,12 +490,8 @@ def test_verify_returns_a_verdict_for_a_forbidden_label_in_the_manifest() -> Non
     store = (8 + len(body)).to_bytes(4, "big") + b"jumb" + body
 
     verdict = verify("Doc." + build_wrapper(store))
-    assert verdict.state is Provenance.INVALID
-    # THE CODE, not only the state. INVALID is reachable from a dozen unrelated
-    # branches, so asserting it alone would still pass if a forbidden label started
-    # being reported as, say, a signature failure -- sending an investigator to look
-    # at a credential when the defect is in the box header.
-    assert StatusCode.TEXT_CORRUPTED_WRAPPER in verdict.codes()
+    codes = [status.code for status in verdict.failure]
+    assert (verdict.state, codes) == (Provenance.INVALID, [StatusCode.TEXT_CORRUPTED_WRAPPER])
 
 
 @pytest.mark.parametrize("algorithm", ["sha1", "md5", "sha3-256", "", "SHA256"])
@@ -602,14 +547,12 @@ def test_the_hash_algorithm_resolves_through_the_enclosing_structure(
     enclosing structure that contains an alg field".
 
     ``alg`` is OPTIONAL in both data-hash-map (18.5.2) and $hashed-uri-map (8.4.2.1),
-    and we required it in both -- so a manifest using the COMMON encoding, where the
-    per-structure alg is omitted and inherited from the claim, read as INVALID here.
-    That is an interop failure pointed at ourselves.
+    so a structure that omits it inherits the claim's.
 
-    The `structure-unsupported` case is the one worth stating: naming sha1 explicitly
-    must be REJECTED, not quietly resolved to the claim's sha256. Falling back on a
-    named-but-unsupported value would let a producer request a weak hash and get a
-    strong one, and neither party would know which was used.
+    ``structure-unsupported``: naming sha1 explicitly must be REJECTED, not resolved to
+    the claim's sha256. Falling back on a named-but-unsupported value would let a
+    producer request a weak hash and get a strong one, and neither party would know
+    which was used.
     """
     from c2patxt._verify import _resolve_algorithm
 
@@ -628,25 +571,49 @@ def test_the_hash_algorithm_resolves_through_the_enclosing_structure(
         ("https://evil.example/assertion", None),
         ("self#jumbf=c2pa.signature", None),
         ("self#jumbf=/c2pa/c2pa.assertions/c2pa.hash.data", None),
+        # Right arity and manifest, but the middle segment is not the assertion store.
+        ("self#jumbf=/c2pa/urn:c2pa:MANIFEST/c2pa.databoxes/c2pa.icon", None),
+        ("self#jumbf=/c2pa/urn:c2pa:MANIFEST/c2pa.signature/x", None),
+        # A label may contain no "/" (11.1.4.1.1), which is why the split is unbounded.
+        # With a bounded split this resolves to the label "a/b".
+        ("self#jumbf=/c2pa/urn:c2pa:MANIFEST/c2pa.assertions/a/b", None),
+        # An empty tail names no assertion, in either form.
+        ("self#jumbf=c2pa.assertions/", None),
+        ("self#jumbf=/c2pa/urn:c2pa:MANIFEST/c2pa.assertions/", None),
+        ("self#jumbf=c2pa.assertions/a/b", "a/b"),
     ],
-    ids=["manifest-relative", "store-relative", "other-manifest", "http", "not-an-assertion", "no-manifest-label"],
+    ids=[
+        "manifest-relative",
+        "store-relative",
+        "other-manifest",
+        "http",
+        "not-an-assertion",
+        "no-manifest-label",
+        "wrong-segment",
+        "signature-segment",
+        "store-label-with-slash",
+        "empty-tail",
+        "store-relative-empty-tail",
+        "manifest-relative-slash",
+    ],
 )
 def test_an_assertion_uri_resolves_in_both_forms(url: str, expected_label: str | None) -> None:
     """C2PA 8.4.2.1 verbatim: "These self#jumbf URIs may be relative to the entire
     C2PA Manifest Store, in which case they shall start with a `/`, or relative to the
     current C2PA Manifest."
 
-    The specification's OWN Example 1 uses the store-relative form
+    The specification's own Example 1 uses the store-relative form
     (``self#jumbf=/c2pa/urn:c2pa:F095F30E-.../c2pa.assertions/c2pa.thumbnail.claim``),
-    and 10.2.1's claim-map-v2 example uses it in ``redacted_assertions``. We accepted
-    only the manifest-relative form, so a conforming manifest read as INVALID with
-    ``assertion.outsideManifest``.
+    and 10.2.1's claim-map-v2 example uses it in ``redacted_assertions``.
 
-    THE STORE-RELATIVE FORM IS NOT SIMPLY A LONGER PREFIX. It names a manifest, and
-    that manifest must be THIS one -- otherwise a claim could point at a different
-    manifest's assertion, which is precisely what ``assertion.outsideManifest`` exists
-    to catch. ``other-manifest`` is the case that distinguishes parsing the label from
-    widening the prefix test.
+    The store-relative form names a manifest, and it must be THIS one, or a claim could
+    point at another manifest's assertion. ``other-manifest`` tells parsing the label
+    from widening the prefix test; the rows after ``no-manifest-label`` check each
+    component, not only the arity.
+
+    ``manifest-relative-slash`` is permissive on purpose: that form has no segment
+    after the label, so "a/b" is the label. 11.1.4.1.1 forbids a "/" in a label; we do
+    not enforce that here, and the lookup then finds nothing.
     """
     from c2patxt._verify import _assertion_label
 
@@ -690,11 +657,13 @@ def test_hard_bindings_are_counted_across_the_instance_convention(labels: list[s
         ("self#jumbf=c2pa.signature", True),
         ("self#jumbf=/c2pa/urn:c2pa:MANIFEST/c2pa.signature", True),
         ("self#jumbf=/c2pa/urn:c2pa:OTHER/c2pa.signature", False),
+        # Right arity and manifest, but it names the claim box.
+        ("self#jumbf=/c2pa/urn:c2pa:MANIFEST/c2pa.claim.v2", False),
         ("self#jumbf=c2pa.assertions/c2pa.actions.v2", False),
         ("https://evil.example/signature", False),
         ("", False),
     ],
-    ids=["manifest-relative", "store-relative", "other-manifest", "an-assertion", "http", "empty"],
+    ids=["manifest-relative", "store-relative", "other-manifest", "claim-box", "an-assertion", "http", "empty"],
 )
 def test_the_claims_signature_uri_must_resolve_inside_this_manifest(url: str, resolves: bool) -> None:
     """C2PA 15.7 verbatim: "The validator shall retrieve the URI reference for the
@@ -704,15 +673,10 @@ def test_the_claims_signature_uri_must_resolve_inside_this_manifest(url: str, re
     same C2PA Manifest box (as the claim), then the claim shall be rejected with a
     failure code of claimSignature.missing."
 
-    We took the signature box found BY LABEL and never read ``claim["signature"]``
-    beyond a presence check, so a claim naming an https URL or pointing at an
-    assertion still verified.
-
-    LOW EXPLOITABILITY TODAY, and worth doing anyway: the URI is inside the signed
-    bytes and there is exactly one signature box, so an attacker cannot currently
-    redirect us to a signature they control. The moment anything makes a second COSE
-    box reachable -- an update manifest, a compressed manifest, an ingredient -- this
-    check becomes load-bearing with no warning that it was ever absent.
+    The URI is inside the signed claim and a manifest has one signature box, so today
+    an attacker cannot point the verifier at another signature. The check matters once
+    a second COSE box is reachable: an update manifest, a compressed manifest, an
+    ingredient.
     """
     from c2patxt._verify import _signature_uri_resolves
 
@@ -734,18 +698,17 @@ def test_the_claims_signature_uri_must_resolve_inside_this_manifest(url: str, re
 def test_every_link_failure_reports_its_own_code(signer: Signer, link: CborValue, expected: StatusCode) -> None:
     """C2PA 15.10.3.1 walks the claim's links and gives each failure its own code.
 
-    Each row is a distinct thing going wrong with one hashed-uri-map, and each earns a
-    distinct code. Collapsing them -- returning ``assertion.missing`` for a malformed
-    link, say -- would tell an operator the store lacks an assertion when the CLAIM is
-    what is wrong, and this package treats the code as load-bearing: its own conformance
-    vector file states a validator "shall report exactly that code".
+    Each row is a distinct fault in one hashed-uri-map, with its own code. Returning
+    ``assertion.missing`` for a malformed link would tell an operator the store lacks
+    an assertion when the claim is what is wrong. ``outside`` and
+    ``absent-from-the-store`` are the two codes 15.10.3.1 separates:
+    ``assertion.outsideManifest`` for a URI outside this manifest, and
+    ``assertion.missing`` for one that does not resolve.
 
-    ``unsupported-alg`` is the one worth naming. 15.4.2 lets a hashed-uri-map carry its
-    own ``alg``, and 13.1 permits only sha256/384/512 while stating implementations
-    "shall not support additional algorithms on an optional basis" -- so a NAMED but
-    unpermitted algorithm is not a fallback-to-the-claim case, it is a rejection.
+    ``unsupported-alg``: 15.4.2 lets a hashed-uri-map carry its own ``alg``, and 13.1
+    permits only sha256/384/512 -- so a NAMED but unpermitted algorithm is a
+    rejection, not a fallback to the claim's.
     """
-    from c2patxt._extract import extract
     from c2patxt._verify import _link_status
 
     manifest = extract(mark("Hello world.", signer))
@@ -780,15 +743,9 @@ def test_the_hard_binding_reports_each_way_it_can_be_wrong(
     ``c2pa.hash.data`` at all binds to nothing, and ``claim.hardBindings.missing`` says
     so rather than reporting a mismatch against a hash that does not exist.
 
-    Driven through ``_binding_status`` with a substituted assertion because these rows
-    need a `c2pa.hash.data` payload no producer emits. The required-assertion check does
-    NOT mask them in the full path -- a binding assertion that is linked and hash-matched
-    satisfies it whatever its payload holds, so ``verify`` reports
-    ``claim.hardBindings.missing`` alone.
+    Driven through ``_binding_status`` with a substituted assertion, because these rows
+    need a ``c2pa.hash.data`` payload no producer emits.
     """
-    import dataclasses
-
-    from c2patxt._extract import extract
     from c2patxt._locate import find_wrappers
     from c2patxt._verify import _binding_status
     from c2patxt.manifest import ASSERTION_HASH_DATA
@@ -829,16 +786,18 @@ def test_a_credential_that_will_not_parse_yields_a_verdict_not_an_exception(
     An empty ``ExtKeyUsageSyntax`` is illegal to parse; the fixture writes its DER
     directly, because cryptography 51 also refuses to build one. Because
     extensions are parsed lazily, the public verifier must translate the failure to
-    ``signingCredential.invalid``.
+    ``signingCredential.invalid``. The explanation must name the unreadable leaf:
+    ``verify`` forces every certificate field it reads at load time, so the fault never
+    reaches the profile check.
     """
-
     certificate = build_certificate(signing_key, extended_key_usage=())
     signer = Signer(private_key=signing_key, certificates=(certificate,), allow_nonconformant=True)
 
     verdict = verify(mark("Hello world.", signer))
 
-    assert verdict.state is Provenance.INVALID
-    assert StatusCode.SIGNING_CREDENTIAL_INVALID in verdict.codes()
+    codes = [status.code for status in verdict.failure]
+    assert (verdict.state, codes) == (Provenance.INVALID, [StatusCode.SIGNING_CREDENTIAL_INVALID])
+    assert verdict.failure[0].explanation == "x5chain[0] leaf carried bytes that are not a readable certificate"
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -957,19 +916,18 @@ def test_the_instance_convention_requires_digits_after_the_double_underscore() -
     over-strictness half of the same rule.
     """
     from c2patxt._verify import _actions_labels
-    from c2patxt.manifest import ASSERTION_ACTIONS
 
     labels = [
-        ASSERTION_ACTIONS,
-        f"{ASSERTION_ACTIONS}__1",
-        f"{ASSERTION_ACTIONS}__22",
-        f"{ASSERTION_ACTIONS}__x",
-        f"{ASSERTION_ACTIONS}__",
-        f"{ASSERTION_ACTIONS}_1",
-        f"{ASSERTION_ACTIONS}X",
+        "c2pa.actions.v2",
+        "c2pa.actions.v2__1",
+        "c2pa.actions.v2__22",
+        "c2pa.actions.v2__x",
+        "c2pa.actions.v2__",
+        "c2pa.actions.v2_1",
+        "c2pa.actions.v2X",
     ]
 
-    assert _actions_labels(labels) == [ASSERTION_ACTIONS, f"{ASSERTION_ACTIONS}__1", f"{ASSERTION_ACTIONS}__22"]
+    assert _actions_labels(labels) == ["c2pa.actions.v2", "c2pa.actions.v2__1", "c2pa.actions.v2__22"]
 
 
 @pytest.mark.parametrize(
@@ -988,9 +946,9 @@ def test_the_reported_offset_points_at_the_field_that_failed(body: bytes, field:
     encoded wrapper field.
     """
     prefix = "Doc."
-    text = prefix + MARKER + _selectors(body)
+    text = prefix + MARKER + selectors(body)
     encoded = text.encode("utf-8")
-    expected = len((prefix + MARKER + _selectors(field)).encode("utf-8"))
+    expected = len((prefix + MARKER + selectors(field)).encode("utf-8"))
 
     with pytest.raises(MarkCorruptError) as caught:
         locate(text)
@@ -999,31 +957,13 @@ def test_the_reported_offset_points_at_the_field_that_failed(body: bytes, field:
     assert encoded[caught.value.pos : caught.value.pos + 1] != b"", "the offset must land inside the text"
 
 
-def test_a_reference_into_an_unimplemented_data_box_is_missing(signer: Signer) -> None:
-    """A local ``self#jumbf`` destination is not an optional remote retrieval."""
-    from c2patxt._verify import _reference_status
+def test_a_v1_actions_assertion_is_read_not_rejected() -> None:
+    """C2PA names both action assertion labels. 15.10.3.2.3 opens "If the assertion's
+    label is c2pa.actions or c2pa.actions.v2"; Table 7 lists them as one row; 5.1 says a
+    deprecated construct "can be read, but never written". The producer emits v2 and
+    the reader accepts v1.
 
-    manifest = extract(mark("Hello world.", signer))
-    assert manifest is not None
-    cache: dict[tuple[str, str], bytes] = {}
-
-    databox: dict[str, CborValue] = {"url": "self#jumbf=c2pa.databoxes/c2pa.icon", "hash": b"\x00" * 32}
-    assert _reference_status(databox, manifest, cache) is StatusCode.HASHED_URI_MISSING
-
-    # The narrowness, asserted rather than described: an assertion URI that names
-    # nothing present is still a failure, because that destination we did look for.
-    absent: dict[str, CborValue] = {"url": "self#jumbf=c2pa.assertions/c2pa.nonesuch", "hash": b"\x00" * 32}
-    assert _reference_status(absent, manifest, cache) is StatusCode.HASHED_URI_MISSING
-
-
-def test_a_v1_actions_assertion_is_read_not_rejected(signer: Signer) -> None:
-    """C2PA names both action assertion labels. 15.10.3.2.3 opens "If the assertion's label is c2pa.actions
-    or c2pa.actions.v2"; Table 7 lists them as one row; 5.1 says a deprecated construct
-    "can be read, but never written". The producer emits v2 and the reader accepts v1.
-
-    Validation applies the shared ``actions`` array, action name and
-    ``digitalSourceType`` rules. The v2-only ``templates`` and ``softwareAgents`` fields
-    do not exist in a v1 body.
+    This test covers label selection; ``test_verify.py`` verifies a v1 body end to end.
     """
     from c2patxt._verify import _actions_labels
     from c2patxt.manifest import ASSERTION_ACTIONS, ASSERTION_ACTIONS_V1
@@ -1123,6 +1063,10 @@ def test_a_claim_that_is_not_a_map_is_malformed_not_a_corrupt_carrier() -> None:
     ids=["databox", "lookalike-segment", "uppercased", "no-slash", "empty-tail", "absent-assertion"],
 )
 def test_an_unresolved_local_reference_is_missing(signer: Signer, url: str) -> None:
+    """15.10.3.3: a local ``self#jumbf`` reference that names nothing present is
+    ``hashedURI.missing``. A data box is a local destination, not an optional remote
+    retrieval, so ``databox`` is missing too.
+    """
     from c2patxt._verify import _reference_status
 
     manifest = extract(mark("Hello world.", signer))
@@ -1133,64 +1077,9 @@ def test_an_unresolved_local_reference_is_missing(signer: Signer, url: str) -> N
     assert _reference_status(reference, manifest, cache) is StatusCode.HASHED_URI_MISSING
 
 
-@pytest.mark.parametrize(
-    ("url", "resolves"),
-    [
-        ("self#jumbf=/c2pa/urn:c2pa:MANIFEST/c2pa.assertions/c2pa.hash.data", "c2pa.hash.data"),
-        # Right arity and manifest, but the middle segment is not the assertion store.
-        ("self#jumbf=/c2pa/urn:c2pa:MANIFEST/c2pa.databoxes/c2pa.icon", None),
-        ("self#jumbf=/c2pa/urn:c2pa:MANIFEST/c2pa.signature/x", None),
-        # A label may contain no "/" (11.1.4.1.1), which is why the split is unbounded.
-        # With a bounded split this resolves to the label "a/b".
-        ("self#jumbf=/c2pa/urn:c2pa:MANIFEST/c2pa.assertions/a/b", None),
-        # An empty tail names no assertion.
-        ("self#jumbf=c2pa.assertions/", None),
-        # The store-relative form has the same non-empty-label rule.
-        ("self#jumbf=/c2pa/urn:c2pa:MANIFEST/c2pa.assertions/", None),
-        ("self#jumbf=c2pa.assertions/a/b", "a/b"),
-    ],
-    ids=[
-        "store-relative",
-        "wrong-segment",
-        "signature-segment",
-        "store-label-with-slash",
-        "empty-tail",
-        "store-relative-empty-tail",
-        "manifest-relative-slash",
-    ],
-)
-def test_an_assertion_uri_resolves_only_when_every_component_is_right(url: str, resolves: str | None) -> None:
-    """8.4.2.1's two forms, checked component by component rather than by arity alone.
-
-    THE MANIFEST-RELATIVE SLASH CASE IS DELIBERATELY PERMISSIVE: that form has no
-    segment after the label, so "a/b" is simply the label. 11.1.4.1.1 forbids a "/" in
-    a label, and we do not enforce that here -- the lookup then fails to find it. The
-    row is present so the asymmetry with the store-relative form is visible.
-    """
-    from c2patxt._verify import _assertion_label
-
-    assert _assertion_label(url, "urn:c2pa:MANIFEST") == resolves
-
-
-def test_the_signature_uri_must_name_the_signature_box_not_merely_this_manifest() -> None:
-    """15.7's store-relative form, checked at its third component.
-
-    Every existing row varies the arity or the manifest label, so `len(parts)` or
-    `parts[0]` answers first and `parts[1] == LABEL_CLAIM_SIGNATURE` is never reached --
-    dropping it passed the whole suite. A claim whose `signature` URI points at its own
-    CLAIM box, with the right arity and the right manifest, resolved.
-    """
-    from c2patxt._verify import _signature_uri_resolves
-
-    assert _signature_uri_resolves("self#jumbf=/c2pa/urn:c2pa:M/c2pa.signature", "urn:c2pa:M")
-    assert not _signature_uri_resolves("self#jumbf=/c2pa/urn:c2pa:M/c2pa.claim.v2", "urn:c2pa:M")
-
-
 def test_a_generator_name_that_is_not_a_string_is_malformed() -> None:
-    """15.6.2 types `claim_generator_info.name` as a string, and the check was for
-    PRESENCE only in every test: `{"version": "1.0"}` -- name absent -- is covered,
-    `{"name": 42}` was not, so relaxing `isinstance(..., str)` to `"name" not in ...`
-    passed the suite.
+    """15.6.2 types ``claim_generator_info.name`` as a string: ``{"name": 42}`` is as
+    malformed as an absent name.
     """
     from c2patxt._verify import _claim_malformed
 

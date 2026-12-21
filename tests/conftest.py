@@ -1,7 +1,7 @@
 """Shared fixtures.
 
-Certificates are generated here rather than committed, so the suite carries no key
-material and nothing expires. Generation is cheap for Ed25519.
+Certificates are built at run time, not committed. A fixed key seed, serial and
+validity window make them byte-stable across runs.
 """
 
 from __future__ import annotations
@@ -109,8 +109,8 @@ def build_certificate(
     ``basic_constraints=False``
         omit Basic Constraints, which 14.5.1.1 permits: absent is one of the two ways
         of not being a CA, and the EKU requirement is written to cover exactly that.
-    ``extended_key_usage=()``
-        emit an EKU extension with no OIDs in it.
+    ``extended_key_usage``
+        replace the EKU list outright; ``()`` emits an EKU extension with no OIDs.
     ``digital_signature=False``
         keep Key Usage but assert ``contentCommitment`` in place of
         ``digitalSignature``, so the extension is present and still unauthorized.
@@ -119,7 +119,7 @@ def build_certificate(
         issue certificates.
     ``extra_ekus``
         append further EKU OIDs, for the purpose-exclusivity rules. Ignored when
-        ``extended_key_usage`` is given, which replaces the list outright.
+        ``extended_key_usage`` is given.
     ``issuer_name``
         issue under a DIFFERENT name, making the certificate no longer self-signed and
         therefore obliged to carry an Authority Key Identifier. The key is unchanged,
@@ -137,22 +137,15 @@ def build_certificate(
         .subject_name(_name(common_name, organization_name))
         .issuer_name(_name(issuer_name) if issuer_name is not None else _name(common_name, organization_name))
         .public_key(private_key.public_key())
-        # PINNED, not random. x509.random_serial_number() made every test certificate
-        # and signature differ between runs, so exact wire assertions described a new
-        # fixture on every invocation. A suite that claims byte stability cannot seed
-        # itself from an RNG.
-        #
-        # Uniqueness does not matter here: nothing in this suite builds a CA, and no
-        # two certificates are ever compared by serial.
+        # Pinned, not random: a random serial changes every certificate and signature
+        # between runs, and the exact wire assertions need byte-stable fixtures.
         .serial_number(0xC2A7E47_C0FFEE)
         .not_valid_before(not_before)
         .not_valid_after(not_after)
     )
 
-    # conformant=False takes the CA branch below and reaches none of the knobs, so a
-    # caller combining them is asking for something this builder cannot make. Silently
-    # ignoring an argument is how a test comes to assert something about a certificate it
-    # did not build.
+    # conformant=False takes the CA branch, which reads none of these. Refuse the mix
+    # rather than return a certificate the caller did not ask for.
     varied = (
         not key_usage,
         not basic_constraints,
@@ -160,6 +153,7 @@ def build_certificate(
         key_cert_sign,
         extra_ekus,
         extended_key_usage is not None,
+        authority_key_identifier,
         extra_extensions,
     )
     if not conformant and any(varied):
@@ -171,9 +165,8 @@ def build_certificate(
         if basic_constraints:
             builder = builder.add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         builder = builder.add_extension(eku_extension([x509.ObjectIdentifier(oid) for oid in ekus]), critical=False)
-        # Added SECOND so key_usage=False simply skips it. CertificateBuilder is
-        # append-only, so "absent" has to mean "never added" -- and 14.5.1.1
-        # distinguishes absent from present-but-wrong, so the case must be real.
+        # key_usage=False omits the extension. 14.5.1.1 treats absent and
+        # present-but-wrong (digital_signature=False) as different cases.
         if key_usage:
             builder = builder.add_extension(
                 x509.KeyUsage(
@@ -217,10 +210,7 @@ def signing_key() -> Ed25519PrivateKey:
 
 @pytest.fixture(scope="session")
 def signer(signing_key: Ed25519PrivateKey, signing_certificate: x509.Certificate) -> Signer:
-    """The signer every end-to-end test marks with.
-
-    Here rather than in one test module because any public producer test needs it.
-    """
+    """The signer that end-to-end tests mark with."""
     return Signer(private_key=signing_key, certificates=(signing_certificate,))
 
 

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric.ec import SECP256R1, generate_private_key
 from cryptography.hazmat.primitives.asymmetric.ed448 import Ed448PrivateKey
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding
 
 from c2patxt.signing import (
     COSE_ALG_EDDSA,
@@ -29,7 +32,7 @@ def test_signer_accepts_a_conformant_ed25519_credential(
 ) -> None:
     signer = Signer(private_key=signing_key, certificates=(signing_certificate,))
     assert signer.leaf is signing_certificate
-    assert len(signer.x5chain()) == 1
+    assert signer.x5chain() == [signing_certificate.public_bytes(Encoding.DER)]
 
 
 def test_signature_is_sixty_four_bytes_and_verifies(
@@ -44,26 +47,25 @@ def test_signature_is_sixty_four_bytes_and_verifies(
 def test_ed448_is_refused_at_construction() -> None:
     """C2PA 13.2.1: "Ed25519 instance only. No other EdDSA instances are allowed".
 
-    Ed448 shares the COSE algorithm identifier -8, so an implementation checking the
-    alg value alone would accept it and be non-conformant while looking correct.
-    cose-wg's own eddsa-sig-02 vector is exactly this case.
+    Ed448 shares the COSE algorithm identifier -8, so a check on the alg value alone
+    would accept it. cose-wg's eddsa-sig-02 vector is this case.
     """
     key = Ed448PrivateKey.generate()
-    certificate = build_certificate(key)  # type: ignore[arg-type]
+    certificate = build_certificate(key)
     with pytest.raises(ValueError, match="Ed25519 only"):
-        Signer(private_key=key, certificates=(certificate,))  # type: ignore[arg-type]
+        Signer(private_key=key, certificates=(certificate,))  # pyright: ignore[reportArgumentType] -- the runtime guard is the subject
 
 
 def test_an_ecdsa_certificate_is_refused() -> None:
     """ES256 is permitted by C2PA generally, but this package signs Ed25519 only."""
     key = generate_private_key(SECP256R1())
-    certificate = build_certificate(key)  # type: ignore[arg-type]
+    certificate = build_certificate(key)
     with pytest.raises(ValueError, match="Ed25519 only"):
-        Signer(private_key=key, certificates=(certificate,))  # type: ignore[arg-type]
+        Signer(private_key=key, certificates=(certificate,))  # pyright: ignore[reportArgumentType] -- the runtime guard is the subject
 
 
 def test_a_mismatched_key_and_certificate_are_refused(signing_key: Ed25519PrivateKey) -> None:
-    """Checked in BOTH directions: 14.5.1.1 has no Ed25519 SPKI clause, so this is ours."""
+    """14.5.1.1 has no Ed25519 subjectPublicKeyInfo clause, so this check is ours."""
     other = Ed25519PrivateKey.from_private_bytes(bytes(range(32, 64)))
     certificate = build_certificate(other)
     with pytest.raises(ValueError, match="does not match"):
@@ -114,8 +116,7 @@ def test_a8_refuses_formats_with_another_c2pa_carrier(media_type: str, annex: st
 def test_disclosure_is_frozen_and_carries_no_identifying_fields() -> None:
     """Our marking policy forbids tenant, agent, account, user, author or prompt content.
 
-    A closed type turns that legal constraint into a type-system constraint: there
-    is no field to put them in and no generic escape hatch.
+    A closed type leaves no field to put them in and no generic escape hatch.
     """
     disclosure = Disclosure(
         media_type="text/plain",
@@ -123,55 +124,37 @@ def test_disclosure_is_frozen_and_carries_no_identifying_fields() -> None:
         model_name="some-model",
         model_identifier="pkg:generic/some-model@1",
     )
-    fields = set(disclosure.__dataclass_fields__)
+    fields = {field.name for field in dataclasses.fields(disclosure)}
     assert fields == {"media_type", "model_type", "model_name", "model_identifier"}
-    for forbidden in ("tenant", "agent", "account", "user", "author", "prompt", "conversation"):
-        assert not any(forbidden in field for field in fields)
 
     with pytest.raises(AttributeError):
-        disclosure.model_name = "other"  # type: ignore[misc]
+        disclosure.model_name = "other"  # pyright: ignore[reportAttributeAccessIssue] -- the frozen dataclass must refuse this at run time
 
 
-def test_a_nonconformant_certificate_is_refused_at_construction() -> None:
-    """THE PRODUCER APPLIES THE SAME PROFILE THE VERIFIER DOES.
+def test_a_nonconformant_certificate_is_refused_at_construction(signing_key: Ed25519PrivateKey) -> None:
+    """The producer applies the profile the verifier applies.
 
-    Without this, embed() signs happily with a certificate our own verify() rejects,
-    and the only way to discover it is to verify your own output -- which nobody
-    does. `openssl req -x509` defaults, and the natural way to build a self-signed
-    certificate with `cryptography`, both produce cA=TRUE and no EKU. So this is the
-    DEFAULT mistake, not an exotic one, and the cost of catching it late is bytes
-    that already shipped, signed.
+    Otherwise ``embed`` signs with a certificate our own ``verify`` rejects.
+    ``openssl req -x509`` defaults produce this certificate: cA=TRUE and no EKU.
     """
-    key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
-    with pytest.raises(ProfileError):
-        Signer(private_key=key, certificates=(build_certificate(key, conformant=False),))
+    with pytest.raises(ProfileError, match="must not assert cA"):
+        Signer(private_key=signing_key, certificates=(build_certificate(signing_key, conformant=False),))
 
 
-def test_the_escape_hatch_exists_only_to_build_verifier_tests() -> None:
-    """allow_nonconformant must actually work, or the verifier cannot be tested.
-
-    A rejection this strict needs a documented way past it; otherwise the next person
-    who needs to build a bad credential weakens the check itself.
-    """
-    key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
-    signer = Signer(
-        private_key=key,
-        certificates=(build_certificate(key, conformant=False),),
-        allow_nonconformant=True,
-    )
-    assert signer.leaf is not None
+def test_allow_nonconformant_admits_a_nonconformant_certificate(signing_key: Ed25519PrivateKey) -> None:
+    """``allow_nonconformant`` must work, or the verifier's rejections cannot be tested."""
+    certificate = build_certificate(signing_key, conformant=False)
+    signer = Signer(private_key=signing_key, certificates=(certificate,), allow_nonconformant=True)
+    assert signer.leaf is certificate
 
 
 def test_the_claim_signing_eku_is_reachable_from_the_package() -> None:
     """Reachable from the package, because a caller has to name it to build a leaf.
 
-    NOT required by the profile. 14.5.1.1 names no EKU OID;
-    a leaf carrying only id-kp-emailProtection verifies as VALID. It is exported because
-    14.5.1.2 lets a validator accept only credentials bearing an EKU it holds anchors
-    for, so this is the OID a C2PA-aware trust store looks for.
-
-    Requiring an import from c2patxt.signing -- a module the package docstring
-    implies is private -- put the single most necessary value behind the surface.
+    NOT required by the profile. 14.5.1.1 names no EKU OID; a leaf carrying only
+    id-kp-emailProtection verifies as VALID. It is exported because 14.5.1.2 lets a
+    validator accept only credentials bearing an EKU it holds anchors for, so this is
+    the OID a C2PA-aware trust store looks for.
     """
     import c2patxt
 
@@ -179,22 +162,25 @@ def test_the_claim_signing_eku_is_reachable_from_the_package() -> None:
 
 
 @pytest.mark.parametrize(
-    "value",
+    ("member", "table_12_value"),
     [
-        ModelType.GENERIC,
-        ModelType.HUGGINGFACE_TRANSFORMERS,
-        ModelType.ONNX,
-        ModelType.PYTORCH,
-        ModelType.TENSORFLOW,
+        (ModelType.GENERIC, "c2pa.types.model"),
+        (ModelType.HUGGINGFACE_TRANSFORMERS, "c2pa.types.model.huggingface.transformers"),
+        (ModelType.ONNX, "c2pa.types.model.onnx"),
+        (ModelType.PYTORCH, "c2pa.types.model.pytorch"),
+        (ModelType.TENSORFLOW, "c2pa.types.model.tensorflow"),
     ],
+    ids=["GENERIC", "HUGGINGFACE_TRANSFORMERS", "ONNX", "PYTORCH", "TENSORFLOW"],
 )
-def test_every_model_type_is_a_table_12_value(value: str) -> None:
+def test_every_model_type_member_is_its_table_12_value(member: str, table_12_value: str) -> None:
     """C2PA 18.28.2: modelType "is an enumeration of AI model types defined in
-    Table 12".
-
-    The set below is a literal subset of Table 12 rather than a value derived from the
-    package constants. It covers the generic value and every public convenience member.
+    Table 12". Each convenience member is the Table 12 value it is named for.
     """
+    assert member == table_12_value
+
+
+def test_the_exported_model_types_are_table_12() -> None:
+    """``MODEL_TYPES`` is Table 12, copied here as literals rather than from the package."""
     table_12 = {
         "c2pa.types.model",
         "c2pa.types.model.caffe",
@@ -221,7 +207,4 @@ def test_every_model_type_is_a_table_12_value(value: str) -> None:
         "c2pa.types.model.torchscript",
         "c2pa.types.model.xgboost",
     }
-    assert value in table_12
-
-    # The convenience members are a subset; the exported full vocabulary is exact.
     assert set(MODEL_TYPES) == table_12

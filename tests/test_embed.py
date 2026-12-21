@@ -1,7 +1,8 @@
 """Tests for :func:`c2patxt.embed`.
 
-The round trip -- embed then verify -- is the only test that proves the producer and
-the consumer agree, and it is the one a wrong constant fails first.
+Embed-then-verify round trips show that the producer and the verifier agree. They
+cannot catch a constant both sides share, so the wire tests below read the output
+against literals, ``hashlib`` and ``cbor2``.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import cbor2
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding
 from cryptography.x509.oid import NameOID
 
 from c2patxt import (
@@ -29,14 +31,11 @@ from c2patxt import (
     _jumbf,
     embed,
     extract,
-    locate,
     strip,
     verify,
 )
-from c2patxt._cose import parse
-from c2patxt._selectors import selector_to_byte
 from c2patxt.manifest import ManifestStore
-from c2patxt.signing import C2PA_CLAIM_SIGNING_EKU, Signer
+from c2patxt.signing import C2PA_CLAIM_SIGNING_EKU, Disclosure, ModelType, Signer
 from tests.conftest import DISCLOSURE, WHEN, FloatingTimezone
 
 PINNED = EmbedContext(
@@ -45,16 +44,6 @@ PINNED = EmbedContext(
     when=WHEN,
 )
 MARKER = "\ufeff"  # C2PA A.8.4.1 literal, not the production constant.
-
-
-#: This suite exercises the WHOLE stack -- selectors, JUMBF, CBOR, COSE, certificate
-#: profile, hash binding -- against text that genuinely satisfies the binding, rather
-#: than against hand-built fragments.
-
-
-@pytest.fixture(scope="session")
-def signer(signing_key: Ed25519PrivateKey, signing_certificate: x509.Certificate) -> Signer:
-    return Signer(private_key=signing_key, certificates=(signing_certificate,))
 
 
 def _assertion_cbor_bytes(store: ManifestStore, label: str) -> bytes:
@@ -142,14 +131,6 @@ def test_embed_then_verify_round_trips(text: str, signer: Signer) -> None:
     } <= codes
 
 
-def test_nfc_text_precedes_the_wrapper_unchanged(signer: Signer) -> None:
-    """For NFC input, embedding appends the wrapper without changing prior code points."""
-    text = "The quick brown fox."
-    marked = embed(text, signer, DISCLOSURE, context=PINNED)
-    assert marked[: marked.index(MARKER)] == text
-    assert marked.startswith(text)
-
-
 def test_the_mark_is_a_suffix_and_there_is_exactly_one(signer: Signer) -> None:
     """Suffix placement is what makes the two normalization orders agree."""
     marked = embed("Hello world.", signer, DISCLOSURE, context=PINNED)
@@ -163,60 +144,47 @@ def test_the_exclusion_names_the_wrapper_exactly(signer: Signer) -> None:
     Asserted directly rather than trusted via verify(), so an off-by-one shows up
     here as an offset rather than as an unexplained hash mismatch.
     """
-    text = "Hello world."
-    marked = embed(text, signer, DISCLOSURE, context=PINNED)
+    marked = embed("Hello world.", signer, DISCLOSURE, context=PINNED)
     manifest = extract(marked)
     assert manifest is not None
     hash_data = manifest.hash_data
     assert hash_data is not None
 
-    exclusions = hash_data["exclusions"]
-    assert isinstance(exclusions, list)
-    entry = exclusions[0]
-    assert isinstance(entry, dict)
-
-    encoded = marked.encode("utf-8")
-    assert entry["start"] == len(text.encode("utf-8"))
-    assert entry["length"] == len(encoded) - len(text.encode("utf-8"))
+    # One exclusion: from the end of the 12 visible bytes to the end of the text.
+    assert hash_data["exclusions"] == [{"start": 12, "length": len(marked.encode("utf-8")) - 12}]
 
 
 def test_the_wrapper_carries_the_magic_number(signer: Signer) -> None:
-    """A.8.2.2: the public producer emits the literal magic and wrapper version."""
+    """A.8.2.2: the wrapper opens with U+FEFF, the magic ``C2PATXT\\0`` and version 1.
+
+    The selectors are written out by hand from A.8.3.1: byte b below 0x10 is
+    U+FE00 + b, any other is U+E0100 + (b - 0x10). So "C" (0x43) is U+E0133.
+    """
+    magic_and_version = (
+        "\U000e0133\U000e0122\U000e0140\U000e0131\U000e0144\U000e0148\U000e0144"  # "C2PATXT"
+        "\ufe00"  # 0x00, the magic's last byte
+        "\ufe01"  # version 1
+    )
+
     marked = embed("Hello world.", signer, DISCLOSURE, context=PINNED)
 
-    span = locate(marked)
-    assert span is not None
-    emitted = marked.encode("utf-8")[span.utf8_start : span.utf8_stop].decode("utf-8")
-
-    assert emitted.startswith(MARKER)
-    body = bytes(selector_to_byte(ord(char)) or 0 for char in emitted[len(MARKER) :])
-    magic = bytes.fromhex("4332504154585400")
-    assert body[: len(magic)] == magic
-    assert body[len(magic)] == 1
+    assert marked.startswith("Hello world." + MARKER + magic_and_version)
 
 
 def test_the_emitted_disclosure_states_the_model_type(signer: Signer) -> None:
-    """The one field the artefact exists to carry, read back off the wire.
+    """The disclosure Article 50(2) asks for, read back off the wire.
 
-    Article 50(2) is about disclosing that content is machine-generated, and
-    ``modelType`` is where that disclosure lives. On the producer side it was checked
-    only as "the ``Disclosure`` constructor rejects an empty string" -- nothing read
-    it back out of a marked document.
+    ``DISCLOSURE`` is ``ModelType.GENERIC`` with model name ``test-model``.
     """
     marked = embed("Hello world.", signer, DISCLOSURE, context=PINNED)
     store = extract(marked)
     assert store is not None
 
-    disclosure = store.assertion("c2pa.ai-disclosure")
-    assert isinstance(disclosure, dict)
-    assert disclosure["modelType"] == DISCLOSURE.model_type
-    assert disclosure["modelName"] == DISCLOSURE.model_name
+    assert store.assertion("c2pa.ai-disclosure") == {"modelType": "c2pa.types.model", "modelName": "test-model"}
 
 
 def test_non_default_caller_facts_reach_the_signed_wire(signer: Signer) -> None:
     """Public inputs are held by distinct literals at the serialization boundary."""
-    from c2patxt.signing import Disclosure, ModelType
-
     disclosure = Disclosure(
         media_type="text/csv",
         model_type=ModelType.ONNX,
@@ -248,10 +216,11 @@ def test_non_default_caller_facts_reach_the_signed_wire(signer: Signer) -> None:
         "modelIdentifier": "urn:example:model:wire-v7",
     }
 
-    generator = store.claim["claim_generator_info"]
-    assert isinstance(generator, dict)
-    assert generator["name"] == "example-generator"
-    assert generator["version"] == "7.4.1"
+    assert store.claim["claim_generator_info"] == {
+        "name": "example-generator",
+        "version": "7.4.1",
+        "specVersion": "2.4.0",
+    }
 
 
 def test_the_emitted_claim_keeps_a_supplied_instance_id(signer: Signer) -> None:
@@ -272,11 +241,7 @@ def test_the_emitted_claim_keeps_a_supplied_instance_id(signer: Signer) -> None:
 
 
 def test_the_emitted_store_carries_exactly_the_four_assertions(signer: Signer) -> None:
-    """The label set of a store ``embed`` produced, not of a hand-built fixture.
-
-    ``test_extract.py`` asserts this against ``build_manifest_store`` with a fake
-    signature. Dropping an assertion from the emitted store leaves that test green.
-    """
+    """The label set of a store ``embed`` produced, not of a hand-built fixture."""
     marked = embed("Hello world.", signer, DISCLOSURE, context=PINNED)
     store = extract(marked)
     assert store is not None
@@ -289,13 +254,23 @@ def test_the_emitted_store_carries_exactly_the_four_assertions(signer: Signer) -
     }
 
 
-def test_the_emitted_signature_declares_eddsa_in_the_protected_bucket(signer: Signer) -> None:
-    """13.2.1's algorithm, on a signature ``embed`` produced."""
+def test_the_emitted_signature_declares_eddsa_in_the_protected_bucket(
+    signer: Signer, signing_certificate: x509.Certificate
+) -> None:
+    """13.2.1's algorithm, on a signature ``embed`` produced, decoded with ``cbor2``.
+
+    The protected bucket holds ``alg`` (label 1) as EdDSA (-8) and ``x5chain`` (label
+    33) as the one certificate, a bare bstr (RFC 9360 2). Nothing else.
+    """
     marked = embed("Hello world.", signer, DISCLOSURE, context=PINNED)
     store = extract(marked)
     assert store is not None
 
-    assert parse(store.signature).decoded_protected[1] == -8
+    cose_sign1 = cbor2.loads(store.signature)
+    assert isinstance(cose_sign1, cbor2.CBORTag)
+    assert cose_sign1.tag == 18  # COSE_Sign1, RFC 9052 2
+    protected = cose_sign1.value[0]
+    assert cbor2.loads(protected) == {1: -8, 33: signing_certificate.public_bytes(Encoding.DER)}
 
 
 # --------------------------------------------------------------------------------
@@ -304,11 +279,7 @@ def test_the_emitted_signature_declares_eddsa_in_the_protected_bucket(signer: Si
 
 
 def test_embedding_twice_with_a_pinned_context_is_byte_identical(signer: Signer) -> None:
-    """The claim the whole EmbedContext design exists to make testable.
-
-    Ed25519's deterministic nonce (RFC 8032 5.1.6) is what makes this reachable at
-    all; every other varying input is pinned by the context.
-    """
+    """Ed25519 signing is deterministic (RFC 8032 5.1.6); the context pins every other input."""
     first = embed("Hello world.", signer, DISCLOSURE, context=PINNED)
     second = embed("Hello world.", signer, DISCLOSURE, context=PINNED)
     assert first == second
@@ -334,9 +305,8 @@ def test_nfd_input_is_normalized_before_marking(signer: Signer) -> None:
     """A.8.6.1 requires NFC for hashing; we normalize before marking so the
     producer's offsets and the verifier's are over the same bytes.
 
-    The visible text therefore comes back as NFC, which for NFD input is a real
-    change to the caller's bytes. That is deliberate and documented -- the
-    alternative is a mark whose offsets no verifier can reproduce.
+    The visible text therefore comes back as NFC, which for NFD input changes the
+    caller's bytes. The alternative is a mark whose offsets no verifier can reproduce.
     """
     nfd = unicodedata.normalize("NFD", "café")
     assert nfd != "café"
@@ -346,9 +316,9 @@ def test_nfd_input_is_normalized_before_marking(signer: Signer) -> None:
     assert verify(marked).state is Provenance.VALID
 
 
-def test_nfc_input_is_returned_byte_identical(signer: Signer) -> None:
+@pytest.mark.parametrize("text", ["The quick brown fox.", "café and 漢字", "Ends with a space. "])
+def test_nfc_input_is_returned_byte_identical(signer: Signer, text: str) -> None:
     """NFC input is unchanged before the appended wrapper."""
-    text = "café and 漢字"
     marked = embed(text, signer, DISCLOSURE, context=PINNED)
     assert marked[: marked.index(MARKER)] == text
 
@@ -549,13 +519,8 @@ def test_a_seconds_resolution_utc_offset_is_refused(signer: Signer) -> None:
 def test_one_signer_marks_correctly_from_many_threads(signer: Signer) -> None:
     """Holds the README's Thread safety row: one ``Signer`` can mark, and ``verify`` run, on 8 threads.
 
-    There are specific reasons to expect it: every public type is a frozen dataclass,
-    the digest cache is per-call, there is no module-level mutable state, and
-    ``Ed25519PrivateKey.sign`` is safe to call concurrently. Each of those is a reason
-    to believe the conclusion; none of them IS the conclusion. This shares one
-    ``Signer`` across 8 threads, marks 32 distinct documents, and verifies each result
-    -- so torn state shows up as a bad verdict or a raised exception rather than as a
-    passing test about immutability.
+    Frozen types and per-call caches are reasons to expect this, not proof. Torn
+    state would show as a bad verdict or a raised exception.
     """
     texts = [f"Document number {n}." for n in range(32)]
 
@@ -575,7 +540,7 @@ def _signer_with_ca(
     *,
     ca_not_after: datetime.datetime = datetime.datetime(2046, 1, 1, tzinfo=datetime.timezone.utc),
 ) -> Signer:
-    """Build the one carried-CA chain shared by the size and validity regressions."""
+    """A leaf issued by a carried CA, as one ``Signer``; ``ca_not_after`` sets the CA's expiry."""
     ca_key = Ed25519PrivateKey.from_private_bytes(bytes(range(32, 64)))
     ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "c2patxt test CA")])
     leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "c2patxt test leaf")])
@@ -710,10 +675,7 @@ _WINDOW_CASES: list[tuple[_Moment, bool]] = [
 def test_embed_refuses_to_sign_with_a_credential_outside_its_validity(
     signer: Signer, moment: _Moment, ok: bool
 ) -> None:
-    """Every certificate must cover the supplied claimed creation instant.
-
-    The default context supplies the current time. A pinned context makes this a
-    deterministic replay check; it does not attest when the function actually ran.
+    """Every certificate must cover the claimed creation instant, ``EmbedContext.when``.
 
     RFC 5280 4.1.2.5 makes the endpoints inclusive. The adjacent-tick rows distinguish
     both endpoints from the instants immediately outside them.
