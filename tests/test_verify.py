@@ -1,6 +1,6 @@
 # pyright: reportPrivateUsage=false
-# Reaches _verify._check_assertions directly only for states no producer can emit.
-# Public signed-wire cases below hold every externally visible status mapping.
+# Private producer helpers build signed wire that embed() cannot emit. The one direct
+# call into _verify is the 15.10.3.3 reference table, a unit contract on URI shapes.
 """End-to-end tests for :func:`c2patxt.verify`.
 
 The suite exercises selectors, JUMBF, CBOR, COSE, certificate profiles and hash binding
@@ -32,7 +32,9 @@ from cryptography.hazmat.primitives.serialization import Encoding
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from c2patxt import _cbor, _cose, _fixpoint, _jumbf, _verify
-from c2patxt._jumbf import DescriptionBox, JumbfBox
+from c2patxt import manifest as manifest_module
+from c2patxt._extract import _reparse
+from c2patxt._jumbf import DescriptionBox, JumbfBox, parse_superbox
 from c2patxt._selectors import build_wrapper
 from c2patxt.constants import MARKER
 from c2patxt.manifest import (
@@ -42,6 +44,8 @@ from c2patxt.manifest import (
     ASSERTION_HASH_DATA,
     ASSERTION_METADATA,
     ASSERTION_REPOSITORY_RECEIPT,
+    ASSERTION_URI_PREFIX,
+    DEFAULT_HASH_ALGORITHM,
     DIGITAL_SOURCE_TYPE_TRAINED,
     LABEL_ASSERTION_STORE,
     LABEL_CLAIM,
@@ -54,6 +58,9 @@ from c2patxt.manifest import (
     UUID_MANIFEST_STORE,
     Assertion,
     ManifestStore,
+    _prepare_manifest,
+    _serialize_prepared_manifest,
+    hashed_uri,
 )
 from c2patxt.signing import C2PA_CLAIM_SIGNING_EKU, COSE_ALG_EDDSA, Signer
 from c2patxt.status import StatusCode
@@ -64,14 +71,18 @@ from tests.conftest import DISCLOSURE, WHEN, FloatingTimezone, RecordingTrustEva
 from c2patxt import MarkCorruptError, VerifyContext, embed, extract, locate, verify  # isort: skip
 
 
-#: This suite exercises the WHOLE stack -- selectors, JUMBF, CBOR, COSE, certificate
-#: profile, hash binding -- against text that genuinely satisfies the binding, rather
-#: than against hand-built fragments.
-
-
 @pytest.fixture(scope="session")
 def marked(signer: Signer) -> str:
     return mark("The quick brown fox jumps over the lazy dog.", signer)
+
+
+def _rfc9052_sig_structure(protected: bytes, payload: bytes) -> bytes:
+    """RFC 9052 4.4, encoded by cbor2.
+
+    Not ``_cose.sig_structure``: the verifier calls that helper, so a defect in it
+    would sign and verify the same wrong bytes and keep a VALID test green.
+    """
+    return cbor2.dumps(["Signature1", protected, b"", payload], canonical=True)
 
 
 def _test_wrapper(
@@ -104,14 +115,8 @@ def _test_wrapper(
 def test_untouched_text_verifies_as_valid(marked: str) -> None:
     """The whole stack round-trips: sign, embed, locate, parse, verify.
 
-    VALID rather than TRUSTED, and that is the correct answer: the credential is
-    self-signed and no anchors were supplied, so there is nothing to chain to.
-
-    ``at_least`` checks the aggregate verdict. Checking
-    ``CLAIM_SIGNATURE_VALIDATED in verdict.codes()`` is not equivalent:
-    ``codes()`` flattens all three buckets, and that code is genuinely PRESENT on a
-    document whose text was rewritten -- the claim signature really is intact, only
-    the binding broke. A service must therefore decide from the aggregate state.
+    VALID rather than TRUSTED is the correct answer: the credential is self-signed and
+    no anchors were supplied, so there is nothing to chain to.
     """
     verdict = verify(marked)
     assert verdict.at_least(Provenance.VALID)
@@ -121,8 +126,8 @@ def test_untouched_text_verifies_as_valid(marked: str) -> None:
 def test_valid_carries_untrusted_and_that_is_not_an_error(marked: str) -> None:
     """14.3.5 defines Valid WITHOUT requiring signingCredential.trusted.
 
-    Pinned because it is the single most likely thing for an integrator to misread:
-    a failure-bucket code on a manifest that is entirely well-formed and honest.
+    Pinned because it is easy to misread: a failure-bucket code on a manifest that is
+    well-formed and honest.
     """
     verdict = verify(marked)
     assert verdict.state is Provenance.VALID
@@ -144,17 +149,9 @@ def test_authenticated_manifest_cbor_outside_the_writer_subset_is_accepted(signe
     metadata whose value has an array map key, valid CBOR that Python cannot place
     directly in a dict. Every row recomputes each affected digest and signature.
 
-    Each row passes through public verification so both extraction boundaries use the
-    broader reader contract.
+    Each row goes through public ``verify``, which decodes the claim and each
+    assertion under the reader rules.
     """
-    from c2patxt.manifest import (
-        ASSERTION_URI_PREFIX,
-        DEFAULT_HASH_ALGORITHM,
-        _prepare_manifest,
-        _serialize_prepared_manifest,
-        hashed_uri,
-    )
-
     text = "Hello world."
     normalized = unicodedata.normalize("NFC", text)
     start = len(normalized.encode("utf-8"))
@@ -255,7 +252,7 @@ def test_an_unprotected_x5chain_reaches_the_same_signature_checks(signer: Signer
 
     def unprotected_chain(candidate: Signer, claim_bytes: bytes, pad: int) -> bytes:
         protected = _cbor.dumps({_cose.COSE_HEADER_ALG: COSE_ALG_EDDSA})
-        signature = candidate.sign(_cose.sig_structure(protected, claim_bytes))
+        signature = candidate.sign(_rfc9052_sig_structure(protected, claim_bytes))
         return _cbor.dumps(
             _cbor.Tagged(
                 _cbor.TAG_COSE_SIGN1,
@@ -286,7 +283,7 @@ def test_an_unknown_spki_is_an_invalid_credential_not_an_exception(signer: Signe
 
     def hostile_certificate(candidate: Signer, claim_bytes: bytes, pad: int) -> bytes:
         protected = _cbor.dumps({_cose.COSE_HEADER_ALG: COSE_ALG_EDDSA, _cose.COSE_HEADER_X5CHAIN: unknown_spki})
-        signature = candidate.sign(_cose.sig_structure(protected, claim_bytes))
+        signature = candidate.sign(_rfc9052_sig_structure(protected, claim_bytes))
         return _cbor.dumps(
             _cbor.Tagged(
                 _cbor.TAG_COSE_SIGN1,
@@ -313,7 +310,7 @@ def test_an_unreadable_carried_certificate_reports_its_x5chain_index(unreadable_
 
     def unreadable_chain(candidate: Signer, claim_bytes: bytes, pad: int) -> bytes:
         protected = _cbor.dumps({_cose.COSE_HEADER_ALG: COSE_ALG_EDDSA, _cose.COSE_HEADER_X5CHAIN: chain})
-        signature = candidate.sign(_cose.sig_structure(protected, claim_bytes))
+        signature = candidate.sign(_rfc9052_sig_structure(protected, claim_bytes))
         return _cbor.dumps(
             _cbor.Tagged(
                 _cbor.TAG_COSE_SIGN1,
@@ -475,7 +472,7 @@ def test_decoding_with_utf_8_sig_drops_a_saved_byte_order_mark(signer: Signer) -
 
 
 def test_altering_one_character_breaks_the_binding(signer: Signer) -> None:
-    """ATTACK: edit the covered text. The single most important test in the suite."""
+    """ATTACK: edit the covered text."""
     marked = mark("Hello world.", signer)
     verdict = verify(marked.replace("Hello", "Hellp", 1))
     assert verdict.state is Provenance.INVALID
@@ -835,9 +832,8 @@ def test_a_non_conformant_certificate_is_invalid_not_untrusted() -> None:
     ``untrusted`` would let a CA certificate sign claims and still read as VALID.
     """
     key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
-    # allow_nonconformant is required to BUILD this attack at all: Signer now applies
-    # the same 14.5.1.1 profile the verifier does, so the producer refuses it first.
-    # The escape hatch exists precisely so a verifier test can still be written.
+    # Signer applies the verifier's 14.5.1.1 profile, so only allow_nonconformant
+    # lets the test build this credential.
     signer = Signer(
         private_key=key,
         certificates=(build_certificate(key, conformant=False),),
@@ -850,10 +846,7 @@ def test_a_non_conformant_certificate_is_invalid_not_untrusted() -> None:
 
 
 def test_a_supplied_anchor_and_evaluator_reach_trusted(marked: str, signing_certificate: x509.Certificate) -> None:
-    """TRUSTED is reachable, but only with BOTH an anchor and an evaluator.
-
-    Proves the four-state model is not a three-state model with a decorative top.
-    """
+    """TRUSTED is reachable, but only with BOTH an anchor and an evaluator."""
     evaluator = RecordingTrustEvaluator(trusted=True)
     context = VerifyContext(
         anchors_pem=signing_certificate.public_bytes(Encoding.PEM),
@@ -898,12 +891,8 @@ def test_a_corrupt_wrapper_reports_the_specification_code(marked: str) -> None:
     """
     verdict = verify(marked[:-200])
     assert verdict.state is Provenance.INVALID
-    # THE CODE, not merely "something failed". 15.12.1.3.2 names this one for a wrapper
-    # whose "version, algorithm, or manifest length" does not survive: the run is intact
-    # and its declared length overruns what is there. Asserting only that some code was
-    # filed let this test pass for any of thirty reasons, in a file whose own docstring
-    # says a test that checks only INVALID "passes just as happily when the mark fails
-    # for the wrong reason".
+    # 15.12.1.3.2 names this code for a wrapper whose "version, algorithm, or manifest
+    # length" does not survive: the run is intact, and its declared length overruns it.
     assert StatusCode.TEXT_CORRUPTED_WRAPPER in verdict.codes()
 
 
@@ -923,11 +912,10 @@ def test_a_success_code_survives_on_a_tampered_document(signer: Signer) -> None:
 
 
 def test_a_profile_violation_explains_which_rule_failed() -> None:
-    """The diagnosis is carried into the Verdict, not computed and thrown away.
+    """The profile check's diagnosis reaches the Verdict.
 
-    ``check_claim_signing_profile`` already knows exactly which extension is wrong;
-    returning a bare ``signingCredential.invalid`` leaves the caller with a code and
-    no idea what to change on their certificate.
+    A bare ``signingCredential.invalid`` leaves the caller with a code and no idea
+    what to change on their certificate.
     """
     key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
     signer = Signer(
@@ -937,9 +925,12 @@ def test_a_profile_violation_explains_which_rule_failed() -> None:
     )
     verdict = verify(mark("Hello world.", signer))
 
-    explanations = [status.explanation for status in verdict.failure if status.explanation]
-    assert explanations, "signingCredential.invalid arrived with no explanation"
-    assert any("EKU" in text or "cA" in text or "keyCertSign" in text for text in explanations)
+    assert [(status.code, status.explanation) for status in verdict.failure] == [
+        (
+            StatusCode.SIGNING_CREDENTIAL_INVALID,
+            "x5chain[0] leaf: a claim-signing certificate must not assert cA in BasicConstraints (14.5.1.1)",
+        )
+    ]
 
 
 def test_an_unreadable_extension_set_becomes_a_public_status() -> None:
@@ -959,9 +950,9 @@ def test_an_unreadable_extension_set_becomes_a_public_status() -> None:
     verdict = verify(mark("Hello world.", signer))
 
     assert verdict.state is Provenance.INVALID
-    assert StatusCode.SIGNING_CREDENTIAL_INVALID in verdict.codes()
-    assert StatusCode.SIGNING_CREDENTIAL_UNTRUSTED not in verdict.codes()
-    assert [status.explanation for status in verdict.failure if status.explanation]
+    assert [(status.code, status.explanation) for status in verdict.failure] == [
+        (StatusCode.SIGNING_CREDENTIAL_INVALID, "x5chain[0] leaf carried bytes that are not a readable certificate")
+    ]
 
 
 def test_the_manifest_is_returned_even_when_validation_fails(signer: Signer) -> None:
@@ -989,7 +980,7 @@ def test_the_verdict_refuses_to_be_a_boolean(marked: str) -> None:
 
 
 def _forge_assertion_swap(victim: str, attacker_text: str) -> str:
-    """Keep the victim's signed claim fields verbatim; swap the assertion store.
+    """Keep the victim's claim and signature verbatim; replace its hard binding.
 
     THE ATTACK THIS DEFENDS AGAINST. The COSE signature covers only the CLAIM. The
     claim commits to each assertion by a hashed-uri-map. If verify() does not
@@ -1058,9 +1049,8 @@ def _forge_assertion_swap(victim: str, attacker_text: str) -> str:
 def test_swapping_the_assertion_store_does_not_verify(signer: Signer) -> None:
     """ATTACK: reuse a captured claim and signature over a forged assertion store.
 
-    The single most important test in this file. Before the hashed-URI check existed,
-    this produced a full VALID verdict on attacker-chosen text, and TRUSTED wherever
-    the victim's certificate reached an anchor.
+    Without the hashed-URI check this gives VALID on attacker-chosen text, and TRUSTED
+    wherever the victim's certificate reaches an anchor.
     """
     victim = mark("The original, honest sentence.", signer)
     assert verify(victim).state is Provenance.VALID
@@ -1069,10 +1059,9 @@ def test_swapping_the_assertion_store_does_not_verify(signer: Signer) -> None:
 
     verdict = verify(forged)
     assert verdict.state is Provenance.INVALID
-    assert verdict.state is not Provenance.VALID
     assert not verdict.at_least(Provenance.VALID)
-    # The claim signature is INTACT here -- that is the whole point of the attack --
-    # so the only thing that can catch it is the hashed-URI link.
+    # The claim signature is intact, so only the hashed-URI link can catch the swap.
+    assert StatusCode.CLAIM_SIGNATURE_VALIDATED in verdict.codes()
     assert StatusCode.ASSERTION_HASHED_URI_MISMATCH in verdict.codes()
 
 
@@ -1197,77 +1186,36 @@ def test_a_malformed_anchor_bundle_is_rejected_when_the_context_is_built(anchors
         VerifyContext(anchors_pem=anchors)
 
 
-@pytest.mark.parametrize("declared", [False, True], ids=["unlinked", "linked"])
+@pytest.mark.parametrize("linked", [False, True], ids=["unlinked", "linked"])
 @pytest.mark.parametrize("content_type", [b"cbor", b"json", b"xml ", b"uuid", b"zzzz"])
 def test_an_unlinked_assertion_is_rejected_whatever_its_content_type(
-    signer: Signer, content_type: bytes, declared: bool
+    signer: Signer, content_type: bytes, linked: bool
 ) -> None:
-    """C2PA 15.10.3.1: an assertion in the store the claim never linked is
-    `assertion.undeclared`, whatever it contains.
+    """C2PA 15.10.3.1: "If an assertion that is present in the assertion store is not
+    referenced by an element of either the created_assertions or gathered_assertions
+    arrays in the claim ..., the claim shall be rejected with a failure code of
+    `assertion.undeclared`."
 
     The claim commits to assertions by hashed URI, so a box it never named is
-    unauthenticated and its content is irrelevant. Accepting one would let anyone append
-    assertions to a signed manifest and have them read.
+    unauthenticated whatever it holds. Accepting one would let anyone add assertions to
+    a signed manifest. ``assertion.missing`` is the opposite case: the claim names an
+    assertion the store lacks. The linked rows are the control.
     """
-    from c2patxt import _jumbf
-    from c2patxt._extract import _reparse, parse_manifest_store
-    from c2patxt._jumbf import DescriptionBox, JumbfBox, parse_superbox
-    from c2patxt.manifest import LABEL_ASSERTION_STORE
-
-    original = extract(mark("Hello world.", signer))
-    assert original is not None
-
-    store, _ = parse_superbox(original.raw)
-    manifest, _ = _reparse(store.content[0][1])
-
-    smuggled = JumbfBox(
-        description=DescriptionBox(uuid=_jumbf.UUID_CBOR, label="evil", requestable=True),
+    extra = JumbfBox(
+        description=DescriptionBox(uuid=_jumbf.UUID_CBOR, label="c2patxt.extra", requestable=True),
         content=((content_type, b"\xa1\x64evil\xf5"),),
     )
 
-    rebuilt: list[tuple[bytes, bytes]] = []
-    for tbox, payload in manifest.content:
-        child, _ = _reparse(payload)
-        if child.description.label == LABEL_ASSERTION_STORE:
-            widened = JumbfBox(
-                description=child.description,
-                content=(*child.content, (_jumbf.TBOX_SUPERBOX, _jumbf.serialize_superbox(smuggled)[8:])),
-            )
-            rebuilt.append((tbox, _jumbf.serialize_superbox(widened)[8:]))
-        else:
-            rebuilt.append((tbox, payload))
-
-    forged = _jumbf.serialize_superbox(
-        JumbfBox(
-            description=store.description,
-            content=(
-                (
-                    _jumbf.TBOX_SUPERBOX,
-                    _jumbf.serialize_superbox(JumbfBox(description=manifest.description, content=tuple(rebuilt)))[8:],
-                ),
-            ),
-        )
-    )
-
-    parsed = parse_manifest_store(forged)
-    claim = dict(parsed.claim)
-    if declared:
-        links = claim["created_assertions"]
-        assert isinstance(links, list)
-        claim["created_assertions"] = [
-            *links,
-            {
-                "url": "self#jumbf=c2pa.assertions/evil",
-                "hash": hashlib.sha256(parsed.assertion_bytes["evil"]).digest(),
-                "alg": "sha256",
-            },
+    if linked:
+        verdict = verify(_resigned(signer, _unchanged, extra_assertions=(extra,)))
+        assert verdict.state is Provenance.VALID
+    else:
+        verdict = verify(_resigned(signer, _unchanged, unlinked_assertions=(extra,)))
+        assert verdict.state is Provenance.INVALID
+        assert [status.code for status in verdict.failure] == [
+            StatusCode.ASSERTION_UNDECLARED,
+            StatusCode.SIGNING_CREDENTIAL_UNTRUSTED,
         ]
-
-    verdict, ok = _verify._check_assertions(dataclasses.replace(parsed, claim=claim), Verdict(state=Provenance.INVALID))
-
-    assert ok is declared, f"a {content_type!r} assertion, declared={declared}, got the wrong answer"
-    if not declared:
-        assert StatusCode.ASSERTION_UNDECLARED in verdict.codes()
 
 
 def test_the_exclusion_must_name_a_located_wrapper_not_merely_be_trailing(signer: Signer) -> None:
@@ -1277,9 +1225,6 @@ def test_the_exclusion_must_name_a_located_wrapper_not_merely_be_trailing(signer
     distinction: with the exact-span check, ``assertion.dataHash.malformed``; without
     it, the input reaches the hash and reports ``assertion.dataHash.mismatch``. A
     one-byte shift is rejected by the same exact-span check before hashing.
-
-    Both outcomes are invalid, but the exact-span failure has the clause-specific
-    malformed status rather than a digest mismatch.
     """
     marked = mark("Hello world.", signer)
     encoded = marked.encode("utf-8")
@@ -1301,89 +1246,35 @@ def test_the_exclusion_must_name_a_located_wrapper_not_merely_be_trailing(signer
 
 @pytest.mark.parametrize("omit", ["hash-data", "hashed-uri", "both"])
 def test_a_manifest_that_inherits_its_algorithm_from_the_claim_verifies(signer: Signer, omit: str) -> None:
-    """END TO END for 15.4.1 and 15.4.2: the common encoding must verify.
+    """C2PA 15.4.1 and 15.4.2: a structure without ``alg`` uses the claim's.
 
-    Omitting the per-structure ``alg`` and inheriting the claim's is what a conforming
-    producer typically emits -- both fields are optional in their CDDL -- and every
-    such manifest read as INVALID here with ``algorithm.unsupported``.
-
-    Built by re-signing a real claim with the ``alg`` fields stripped, so the
-    signature is genuine and the only variable is the omission.
+    Both fields are optional in their CDDL, so a conforming producer may omit them. The
+    manifest is re-signed with the ``alg`` fields removed, so the omission is its only
+    change.
     """
-    import hashlib
 
-    from c2patxt import _cose, _fixpoint
-    from c2patxt.manifest import (
-        DEFAULT_HASH_ALGORITHM,
-        Assertion,
-        Claim,
-        DescriptionBox,
-        JumbfBox,
-        hashed_uri,
-    )
+    def drop_binding_alg(items: list[Assertion], _claim: dict[str, object]) -> None:
+        if omit == "hashed-uri":
+            return
+        binding = items[3]
+        assert binding.label == ASSERTION_HASH_DATA
+        payload = binding.payload
+        assert _is_string_cbor_map(payload)
+        assert "alg" in payload
+        without_alg = {key: value for key, value in payload.items() if key != "alg"}
+        items[3] = Assertion(label=binding.label, payload=without_alg)
 
-    text = "Hello world."
-    normalized = unicodedata.normalize("NFC", text)
-    start = len(normalized.encode("utf-8"))
-    digest = hashlib.sha256(normalized.encode("utf-8")).digest()
+    def drop_link_alg(_items: list[Assertion], links: list[dict[str, object]]) -> None:
+        if omit == "hash-data":
+            return
+        assert all("alg" in link for link in links)
+        links[:] = [{key: value for key, value in link.items() if key != "alg"} for link in links]
 
-    def prepare(exclusion_length: int) -> Callable[[int], str]:
-        payload: dict[str, object] = {
-            "exclusions": [{"start": start, "length": exclusion_length}],
-            "hash": digest,
-            "pad": b"",
-        }
-        if omit not in {"hash-data", "both"}:
-            payload["alg"] = DEFAULT_HASH_ALGORITHM
-        hash_data = Assertion(label=ASSERTION_HASH_DATA, payload=payload)
+    verdict = verify(_resigned(signer, drop_binding_alg, mutate_links=drop_link_alg))
 
-        link = hashed_uri(hash_data.to_box(), f"self#jumbf=c2pa.assertions/{ASSERTION_HASH_DATA}")
-        if omit in {"hashed-uri", "both"}:
-            link = {key: value for key, value in link.items() if key != "alg"}
-
-        claim = Claim(
-            instance_id="xmp:iid:1",
-            claim_generator_name="c2patxt",
-            claim_generator_version=None,
-            created_assertions=(link,),
-            signature_url="self#jumbf=c2pa.signature",
-        )
-        claim_bytes = _cbor.dumps(claim.to_payload())
-
-        boxes = (
-            JumbfBox(
-                description=DescriptionBox(uuid=UUID_ASSERTION_STORE, label=LABEL_ASSERTION_STORE),
-                content=((b"jumb", _jumbf.serialize_superbox(hash_data.to_box())[8:]),),
-            ),
-            JumbfBox(
-                description=DescriptionBox(uuid=UUID_CLAIM, label=LABEL_CLAIM),
-                content=((b"cbor", claim_bytes),),
-            ),
-        )
-        signed = _cose._prepare_signed_claim(signer, claim_bytes)
-
-        def assemble(pad: int) -> str:
-            return _test_wrapper(
-                boxes,
-                _cose._serialize_signed_claim(signed, pad=pad),
-                manifest_label="urn:c2pa:00000000-0000-4000-8000-000000000007",
-            )
-
-        return assemble
-
-    wrapper, _ = _fixpoint.solve(prepare)
-    verdict = verify(normalized + wrapper)
-
-    # THE ASSERTION IS THE ABSENCE of algorithm.unsupported, plus a matching binding.
-    # Both prove the resolution ran: _binding_status would have returned
-    # algorithm.unsupported before hashing, and _link_status would have returned it
-    # before comparing the digest.
-    assert StatusCode.ALGORITHM_UNSUPPORTED not in verdict.codes()
+    assert verdict.state is Provenance.VALID
     assert StatusCode.DATA_HASH_MATCH in verdict.codes()
-
-    # This hand-built manifest carries only the hard binding, so it is INVALID for a
-    # different and correct reason: the required actions assertion is absent.
-    assert StatusCode.ASSERTION_MISSING in verdict.codes()
+    assert verdict.codes().count(StatusCode.ASSERTION_HASHED_URI_MATCH) == 4
 
 
 @pytest.mark.parametrize(
@@ -1410,7 +1301,7 @@ def test_a_manifest_that_inherits_its_algorithm_from_the_claim_verifies(signer: 
     ],
 )
 def test_the_claims_signature_uri_is_resolved_not_assumed(
-    signer: Signer, signing_certificate: x509.Certificate, monkeypatch: pytest.MonkeyPatch, url: str, state: Provenance
+    signer: Signer, signing_certificate: x509.Certificate, url: str, state: Provenance
 ) -> None:
     """C2PA 15.7: "The validator shall retrieve the URI reference for the signature
     from the value of the claim's `signature` field and resolve the URI reference to
@@ -1419,9 +1310,7 @@ def test_the_claims_signature_uri_is_resolved_not_assumed(
     Manifest box (as the claim), then the claim shall be rejected with a failure code
     of `claimSignature.missing`."
 
-    The test changes the producer's signed URI and reruns the full mark pipeline. A URI
-    that does not resolve to the carried signature box must yield
-    ``claimSignature.missing``.
+    Each row re-signs the claim with a different ``signature`` URI.
 
     THE TWO TRUSTED ROWS ARE THE CONTROL, and they are why this test can fail in both
     directions: 8.4.2.1 allows the store-relative form for this field exactly as it
@@ -1429,127 +1318,19 @@ def test_the_claims_signature_uri_is_resolved_not_assumed(
     conforming manifest. ``another-manifest`` and ``too-many-segments`` are the two
     ways a prefix test alone would wave through a URI pointing outside this manifest.
     """
-    from c2patxt import manifest as manifest_module
 
-    # conftest's producer pins the manifest UUID, which is what lets the
-    # store-relative row name the manifest it belongs to. Every other row ignores it.
-    monkeypatch.setattr(
-        manifest_module,
-        "CLAIM_SIGNATURE_URI",
-        url.format(label="urn:c2pa:00000000-0000-4000-8000-000000000007"),
-        raising=True,
-    )
-    marked = mark("Hello world.", signer)
+    def sign_url(_items: list[Assertion], claim: dict[str, object]) -> None:
+        claim["signature"] = url.format(label=_RESIGNED_MANIFEST_LABEL)
 
     evaluator = RecordingTrustEvaluator(trusted=True)
     context = VerifyContext(
         anchors_pem=signing_certificate.public_bytes(Encoding.PEM),
         trust_evaluator=evaluator,
     )
-    verdict = verify(marked, context=context)
+    verdict = verify(_resigned(signer, sign_url), context=context)
 
     assert verdict.state is state
-    if state is Provenance.INVALID:
-        assert StatusCode.CLAIM_SIGNATURE_MISSING in verdict.codes()
-
-
-def test_an_undeclared_assertion_gets_its_own_code(signer: Signer) -> None:
-    """C2PA 15.10.3.1: "If an assertion that is present in the assertion store is not
-    referenced by an element of either the created_assertions or gathered_assertions
-    arrays in the claim (or the assertions array in the v1 claim), the claim shall be
-    rejected with a failure code of `assertion.undeclared`."
-
-    ``assertion.missing`` is the opposite condition: the claim names an assertion the
-    store lacks. Here the store holds an assertion the claim never names.
-    """
-    from c2patxt import _jumbf
-    from c2patxt._extract import _reparse, parse_manifest_store
-    from c2patxt._jumbf import DescriptionBox, JumbfBox, parse_superbox
-    from c2patxt.manifest import LABEL_ASSERTION_STORE
-
-    original = extract(mark("Hello world.", signer))
-    assert original is not None
-
-    store, _ = parse_superbox(original.raw)
-    manifest, _ = _reparse(store.content[0][1])
-    smuggled = JumbfBox(
-        description=DescriptionBox(uuid=_jumbf.UUID_CBOR, label="c2patxt.extra", requestable=True),
-        content=((b"cbor", b"\xa1\x64evil\xf5"),),
-    )
-
-    rebuilt: list[tuple[bytes, bytes]] = []
-    for tbox, payload in manifest.content:
-        child, _ = _reparse(payload)
-        if child.description.label == LABEL_ASSERTION_STORE:
-            widened = JumbfBox(
-                description=child.description,
-                content=(*child.content, (_jumbf.TBOX_SUPERBOX, _jumbf.serialize_superbox(smuggled)[8:])),
-            )
-            rebuilt.append((tbox, _jumbf.serialize_superbox(widened)[8:]))
-        else:
-            rebuilt.append((tbox, payload))
-
-    forged = _jumbf.serialize_superbox(
-        JumbfBox(
-            description=store.description,
-            content=(
-                (
-                    _jumbf.TBOX_SUPERBOX,
-                    _jumbf.serialize_superbox(JumbfBox(description=manifest.description, content=tuple(rebuilt)))[8:],
-                ),
-            ),
-        )
-    )
-
-    verdict, ok = _verify._check_assertions(parse_manifest_store(forged), Verdict(state=Provenance.INVALID))
-
-    assert not ok
-    assert StatusCode.ASSERTION_UNDECLARED in verdict.codes()
-    assert StatusCode.ASSERTION_MISSING not in verdict.codes()
-
-
-@pytest.mark.parametrize(
-    ("hash_field", "expected"),
-    [
-        ({}, StatusCode.DATA_HASH_MISMATCH),
-        ({"hash": None}, StatusCode.DATA_HASH_MALFORMED),
-        ({"hash": "not bytes"}, StatusCode.DATA_HASH_MALFORMED),
-        ({"hash": 12}, StatusCode.DATA_HASH_MALFORMED),
-        ({"hash": []}, StatusCode.DATA_HASH_MALFORMED),
-        ({"hash": {}}, StatusCode.DATA_HASH_MALFORMED),
-        ({"hash": b""}, b""),
-        ({"hash": b"\x00" * 32}, b"\x00" * 32),
-    ],
-    ids=["absent", "null", "text", "integer", "array", "map", "empty-bytes", "digest"],
-)
-def test_an_absent_hash_field_is_a_mismatch_and_a_malformed_one_is_not(
-    hash_field: dict[str, object], expected: StatusCode | bytes
-) -> None:
-    """C2PA 15.12.1.1: "If the `hash` field is not present, then the manifest shall be
-    rejected with a failure code of `assertion.dataHash.mismatch`."
-
-    ABSENT AND MALFORMED ARE DIFFERENT CONDITIONS, and we collapsed them: any ``hash``
-    that was not ``bytes`` -- including no ``hash`` at all -- produced
-    ``assertion.dataHash.malformed``. The clause names ``mismatch`` for absence
-    specifically, and says nothing that would license ``malformed`` there.
-
-    The specification's choice is not arbitrary. An assertion with no ``hash`` is
-    complete and well-formed and simply fails to bind anything, so the honest reading
-    is that the binding did not hold. A ``hash`` present as a string, an integer, an
-    array or a map is an assertion whose SYNTAX is wrong, which is what ``malformed``
-    describes.
-
-    ``empty-bytes`` and ``digest`` are the controls, and they are why this test can
-    fail in both directions: both are present and well-typed, so both must be handed
-    back for comparison rather than short-circuited. A branch keyed on emptiness or on
-    truthiness instead of on PRESENCE would swallow the first of them.
-    """
-    # Built as object and narrowed at the call, because the whole point is to hand
-    # _expected_digest values CborValue does not admit -- which is what an attacker
-    # supplies and what the decoder will hand us.
-    hash_data: dict[str, object] = {"exclusions": [{"start": 0, "length": 1}], "alg": "sha256", **hash_field}
-
-    assert _verify._expected_digest(hash_data) == expected  # pyright: ignore[reportArgumentType] -- see above
+    assert (StatusCode.CLAIM_SIGNATURE_MISSING in verdict.codes()) is (state is Provenance.INVALID)
 
 
 @pytest.fixture(scope="session")
@@ -1565,19 +1346,11 @@ def store(signer: Signer) -> ManifestStore:
 CborMap = dict[_cbor.CborKey, _cbor.CborValue]
 
 
-def _copy_cbor_map(
-    mapping: dict[int | str | bytes, _cbor.CborValue] | dict[_cbor.CborKey, _cbor.CborValue],
-) -> CborMap:
-    """Copy either decoded-map branch into the generic key type."""
-    return {key: value for key, value in mapping.items()}
-
-
 def _widen(mapping: dict[str, _cbor.CborValue]) -> CborMap:
     """The same map, retyped for a ``CborValue`` slot.
 
     ``dict`` is invariant in its key type, so a ``dict[str, ...]`` is not a
-    ``dict[int | str | bytes, ...]`` however obviously every key fits. Rebuilding is a
-    real conversion rather than a cast, which is why it is allowed to be this dull.
+    ``dict[int | str | bytes, ...]``. Rebuilding converts it without a cast.
     """
     return {key: value for key, value in mapping.items()}
 
@@ -1591,8 +1364,8 @@ def _is_string_cbor_map(value: object) -> TypeGuard[dict[str, _cbor.CborValue]]:
     return isinstance(decoded, dict) and all(isinstance(key, str) for key in decoded)
 
 
-#: 8.4.2.1's store-relative form, naming THIS manifest: the shape of the spec's
-#: own Example 1, naming the version-4 UUID pinned by conftest.
+#: 8.4.2.1's store-relative form, the shape of the specification's Example 1, naming
+#: the manifest UUID that conftest pins.
 _STORE_RELATIVE = (
     f"self#jumbf=/c2pa/urn:c2pa:00000000-0000-4000-8000-000000000007/c2pa.assertions/{ASSERTION_AI_DISCLOSURE}"
 )
@@ -1603,10 +1376,8 @@ def _icon(
 ) -> dict[str, _cbor.CborValue]:
     """A hashed-uri-map pointing at a real assertion, with fields replaced or removed.
 
-    ``drop`` rather than a sentinel value: every ill-typed override a test wants to
-    pass -- an integer URL, a string digest -- is itself a perfectly good
-    ``CborValue``, so the only thing needing special handling is ABSENCE, and a
-    sentinel would have to be smuggled through a slot typed to reject it.
+    ``drop`` removes a field. Every ill-typed override is itself a valid ``CborValue``,
+    so only absence needs its own argument.
     """
     label = ASSERTION_AI_DISCLOSURE
     reference: dict[str, _cbor.CborValue] = {
@@ -1688,6 +1459,9 @@ def test_a_hashed_uri_reference_follows_the_15_10_3_3_procedure(
 
     ``store-relative-resolves`` is 8.4.2.1's second URI shape, from the specification's
     Example 1. ``alg-inherited-from-the-claim`` is the 15.4.2 control.
+
+    A unit table: the rows are URI shapes. The signed-wire icon tests show that these
+    codes reach :func:`verify`.
     """
     reference = _icon(store, drop=drop, **overrides)
 
@@ -1793,10 +1567,9 @@ def test_an_actions_assertion_icon_is_validated_too(signer: Signer, site: str, p
 
 
 #: One actions assertion each, so a row reads as what it is: which assertion holds the
-#: inception action, and which merely edits.
-_SRC = DIGITAL_SOURCE_TYPE_TRAINED
-
+#: inception action, and which only edits.
 _ACTIONS_CREATED: CborMap = {"actions": [{"action": "c2pa.created", "digitalSourceType": DIGITAL_SOURCE_TYPE_TRAINED}]}
+_ACTIONS_CREATED_BARE: CborMap = {"actions": [{"action": "c2pa.created"}]}
 _ACTIONS_OPENED: CborMap = {"actions": [{"action": "c2pa.opened"}]}
 _ACTIONS_EDITED: CborMap = {"actions": [{"action": "c2pa.edited"}]}
 
@@ -1810,53 +1583,57 @@ _NEITHER: set[bool] = set()
         (_ACTIONS_CREATED, _ACTIONS_EDITED, {False}),
         (_ACTIONS_CREATED, _ACTIONS_OPENED, _NEITHER),
         (_ACTIONS_CREATED, _ACTIONS_CREATED, _NEITHER),
+        (_ACTIONS_CREATED, _ACTIONS_CREATED_BARE, _NEITHER),
         (_ACTIONS_EDITED, _ACTIONS_CREATED, {True}),
         (_ACTIONS_EDITED, _ACTIONS_EDITED, _NEITHER),
     ],
-    ids=["inception-in-the-first", "two-inceptions", "two-created", "inception-in-the-second", "no-inception"],
+    ids=[
+        "inception-in-the-first",
+        "two-inceptions",
+        "two-created",
+        "second-created-without-source-type",
+        "inception-in-the-second",
+        "no-inception",
+    ],
 )
 @pytest.mark.parametrize("reversed_order", [False, True], ids=["claim-order-matches", "claim-order-reversed"])
 def test_only_the_first_actions_assertion_may_carry_the_inception(
-    store: ManifestStore,
+    signer: Signer,
     first: CborMap,
     second: CborMap,
     accepted_when: set[bool],
     reversed_order: bool,
 ) -> None:
     """C2PA 15.10.3.2.3 and 15.10.1.2: the inception action belongs to the FIRST actions
-    assertion, and to exactly one.
+    assertion, and to exactly one. 18.15.2: "The full set of actions assertions in a
+    C2PA Manifest shall contain no more than one action whose type is either
+    `c2pa.created` or `c2pa.opened`."
 
-    WE INSPECTED ONE LABEL. `_store_shape_status` read `assertions.get("c2pa.actions.v2")`
-    exactly, so a store carrying both `c2pa.actions.v2` and `c2pa.actions.v2__1` -- each
-    declared, hash-matched, each with its own inception action -- was accepted. 6.4's
-    `__N` convention is what makes the second label legal, which is why reading one label
-    is not enough.
+    6.4's ``__N`` convention makes ``c2pa.actions.v2__1`` a second actions assertion, so
+    reading the base label alone is not enough.
+
+    "First" follows the claim's ``created_assertions`` order. The reversed rows link
+    ``__1`` first while the store still holds the base label first, so a check that
+    walks the store instead of the claim fails them.
     """
-    label, other = ASSERTION_ACTIONS, f"{ASSERTION_ACTIONS}__1"
 
-    # BOTH assertions are real boxes under their OWN labels, built through the helper so
-    # each one's bytes decode to its own payload. Mapping two labels to byte-identical
-    # payloads is a state the parser refuses:
-    # both would decode to the same label and _children_with_bytes rejects duplicates.
-    tampered = _with_assertion(_with_assertion(store, label, first), other, second)
+    def two_actions(items: list[Assertion], _claim: dict[str, object]) -> None:
+        items[0] = Assertion(label=ASSERTION_ACTIONS, payload=first)
+        items.append(Assertion(label=f"{ASSERTION_ACTIONS}__1", payload=second))
 
-    # THE SECOND ASSERTION IS LINKED FIRST when reversed_order is set. That is the only
-    # way to separate claim order from store order: the store's dict keeps `label` at
-    # position 0 either way, so a version of _actions_labels walking
-    # manifest.assertions.keys() instead of the claim's links passes every forward row.
-    if reversed_order:
-        ordered = tampered.claim["created_assertions"]
-        assert isinstance(ordered, list)
-        rotated: list[_cbor.CborValue] = [*ordered[-1:], *ordered[:-1]]
-        tampered = dataclasses.replace(tampered, claim={**tampered.claim, "created_assertions": rotated})
+    def second_linked_first(_items: list[Assertion], links: list[dict[str, object]]) -> None:
+        if reversed_order:
+            links.insert(0, links.pop())
 
-    verdict, accepted = _verify._check_assertions(tampered, Verdict(state=Provenance.INVALID))
+    verdict = verify(_resigned(signer, two_actions, mutate_links=second_linked_first))
 
-    assert accepted is (reversed_order in accepted_when)
-    # 15.10.3.2.3 names the code for every rejecting row here. A bare bool would accept
-    # assertion.missing or claim.malformed just as readily, and a mutation that returned
-    # the wrong one survived the whole suite until this line existed.
-    if not accepted:
+    assert StatusCode.CLAIM_SIGNATURE_VALIDATED in verdict.codes()
+    if reversed_order in accepted_when:
+        assert verdict.state is Provenance.VALID
+    else:
+        assert verdict.state is Provenance.INVALID
+        # 15.10.3.2.3 names this code. INVALID alone would also pass for
+        # assertion.missing or claim.malformed.
         assert StatusCode.ASSERTION_ACTION_MALFORMED in verdict.codes()
 
 
@@ -1872,7 +1649,7 @@ def test_only_the_first_actions_assertion_may_carry_the_inception(
     ids=["declares-it", "declares-nothing", "wrong-hash", "empty-list", "not-a-list"],
 )
 def test_an_assertion_declared_in_gathered_assertions_is_declared(
-    store: ManifestStore, gathered: str, expected: StatusCode | None
+    signer: Signer, gathered: str, expected: StatusCode | None
 ) -> None:
     """C2PA 15.10.3.1: "Each assertion in the created_assertions **and
     gathered_assertions** fields of the claim (and in the assertions field of a v1
@@ -1881,86 +1658,103 @@ def test_an_assertion_declared_in_gathered_assertions_is_declared(
     part of the Claim and are therefore also validated according to this validation
     algorithm."
 
-    And the rule #82 quotes: an assertion is undeclared only if it is "not referenced by
-    an element of **either** the created_assertions **or** gathered_assertions arrays".
+    The same clause calls an assertion undeclared only if it is "not referenced by an
+    element of **either** the created_assertions **or** gathered_assertions arrays".
 
     ``claim-map-v2`` declares the field ``? "gathered_assertions": [1* $hashed-uri-map]``
-    — optional, and non-empty **if present**, which is why ``empty-list`` is
-    ``claim.malformed`` rather than simply ignored. ``wrong-hash`` is the control that
-    matters: a gathered assertion is authenticated by the same hashed URI as a created
-    one, so declaring it is not the same as trusting it.
+    -- optional, and non-empty **if present**, which is why ``empty-list`` is
+    ``claim.malformed`` rather than ignored. ``wrong-hash`` is the control that matters:
+    a gathered assertion is authenticated by the same hashed URI as a created one, so
+    declaring it is not the same as trusting it.
+
+    Every row carries the same assertion in the store; only the claim differs.
     """
     label = "c2patxt.gathered"
-    raw = b"\xa1\x64note\xf5"
-    links: list[_cbor.CborValue] = [
-        {
-            "url": f"self#jumbf=c2pa.assertions/{label}",
-            "hash": b"\x00" * 32 if gathered == "wrong-hash" else hashlib.sha256(raw).digest(),
-            "alg": "sha256",
-        }
-    ]
-    field: _cbor.CborValue = {
-        "declares-it": links,
-        "wrong-hash": links,
-        "declares-nothing": None,
-        "empty-list": [],
-        "not-a-list": "nope",
-    }[gathered]
+    extra = Assertion(label=label, payload={"note": "from an ingredient"}).to_box()
+    linked = gathered in {"declares-it", "wrong-hash"}
 
-    claim = dict(store.claim)
-    if field is not None:
-        claim["gathered_assertions"] = field
-    tampered = dataclasses.replace(
-        store,
-        claim=claim,
-        assertions={**store.assertions, label: {"note": True}},
-        assertion_bytes={**store.assertion_bytes, label: raw},
+    def set_field(_items: list[Assertion], claim: dict[str, object]) -> None:
+        if gathered == "empty-list":
+            claim["gathered_assertions"] = []
+        elif gathered == "not-a-list":
+            claim["gathered_assertions"] = "nope"
+
+    def break_hash(_items: list[Assertion], links: list[dict[str, object]]) -> None:
+        if gathered == "wrong-hash":
+            links[-1] = {**links[-1], "hash": b"\x00" * 32}
+
+    verdict = verify(
+        _resigned(
+            signer,
+            set_field,
+            extra_assertions=(extra,) if linked else (),
+            unlinked_assertions=() if linked else (extra,),
+            gathered_labels=(label,) if linked else (),
+            mutate_links=break_hash,
+        )
     )
 
-    verdict, ok = _verify._check_assertions(tampered, Verdict(state=Provenance.INVALID))
-
-    assert ok is (expected is None)
-    if expected is not None:
+    assert StatusCode.CLAIM_SIGNATURE_VALIDATED in verdict.codes()
+    if expected is None:
+        assert verdict.state is Provenance.VALID
+    else:
+        assert verdict.state is Provenance.INVALID
         assert expected in verdict.codes()
 
 
-def test_each_matched_claim_link_records_its_original_url_in_order(store: ManifestStore) -> None:
-    """15.10.3.1 records one success per created or gathered hashed URI."""
-    created = store.claim["created_assertions"]
-    assert isinstance(created, list)
-    duplicate = next(
-        link
-        for link in created
-        if isinstance(link, dict) and str(link.get("url", "")).endswith(ASSERTION_AI_DISCLOSURE)
+def _assertion_url(label: str) -> str:
+    return f"self#jumbf=c2pa.assertions/{label}"
+
+
+def _matched_urls(verdict: Verdict) -> list[str | None]:
+    return [status.url for status in verdict.success if status.code is StatusCode.ASSERTION_HASHED_URI_MATCH]
+
+
+def test_each_matched_claim_link_records_its_original_url_in_order(signer: Signer) -> None:
+    """15.10.3.1 records one success per created or gathered hashed URI, in claim order.
+
+    The AI disclosure is gathered and also linked a second time at the end of
+    ``created_assertions``, so a set, a sort or a merge of the two arrays each gives a
+    different list.
+    """
+
+    def link_disclosure_twice(items: list[Assertion], links: list[dict[str, object]]) -> None:
+        index = next(index for index, item in enumerate(items) if item.label == ASSERTION_AI_DISCLOSURE)
+        links.append(links[index])
+
+    verdict = verify(
+        _resigned(
+            signer,
+            _unchanged,
+            gathered_labels=(ASSERTION_AI_DISCLOSURE,),
+            mutate_links=link_disclosure_twice,
+        )
     )
-    claim = {
-        **store.claim,
-        "created_assertions": [*created, duplicate],
-        "gathered_assertions": [duplicate],
-    }
 
-    verdict, ok = _verify._check_assertions(dataclasses.replace(store, claim=claim), Verdict(state=Provenance.INVALID))
-
-    assert ok
-    expected = [link["url"] for link in [*created, duplicate, duplicate] if isinstance(link, dict)]
-    actual = [status.url for status in verdict.success if status.code is StatusCode.ASSERTION_HASHED_URI_MATCH]
-    assert actual == expected
+    assert verdict.state is Provenance.VALID
+    assert _matched_urls(verdict) == [
+        _assertion_url(ASSERTION_ACTIONS),
+        _assertion_url(ASSERTION_METADATA),
+        _assertion_url(ASSERTION_HASH_DATA),
+        _assertion_url(ASSERTION_AI_DISCLOSURE),
+        _assertion_url(ASSERTION_AI_DISCLOSURE),
+    ]
 
 
-def test_hash_matches_before_a_later_link_failure_are_not_discarded(store: ManifestStore) -> None:
+def test_hash_matches_before_a_later_link_failure_are_not_discarded(signer: Signer) -> None:
     """A later mismatch invalidates the claim but not the matches already established."""
-    created = store.claim["created_assertions"]
-    assert isinstance(created, list)
-    good: list[CborMap] = [_copy_cbor_map(link) for link in created if isinstance(link, dict)]
-    assert len(good) == len(created)
-    damaged = {**good[-1], "hash": b"\x00" * 32}
-    claim = {**store.claim, "created_assertions": [*good[:-1], damaged]}
 
-    verdict, ok = _verify._check_assertions(dataclasses.replace(store, claim=claim), Verdict(state=Provenance.INVALID))
+    def damage_last_link(_items: list[Assertion], links: list[dict[str, object]]) -> None:
+        links[-1] = {**links[-1], "hash": b"\x00" * 32}
 
-    assert not ok
-    actual = [status.url for status in verdict.success if status.code is StatusCode.ASSERTION_HASHED_URI_MATCH]
-    assert actual == [link["url"] for link in good[:-1]]
+    verdict = verify(_resigned(signer, _unchanged, mutate_links=damage_last_link))
+
+    assert verdict.state is Provenance.INVALID
+    assert _matched_urls(verdict) == [
+        _assertion_url(ASSERTION_ACTIONS),
+        _assertion_url(ASSERTION_AI_DISCLOSURE),
+        _assertion_url(ASSERTION_METADATA),
+    ]
     assert StatusCode.ASSERTION_HASHED_URI_MISMATCH in verdict.codes()
 
 
@@ -1990,55 +1784,36 @@ def test_the_validity_window_includes_its_own_endpoints(
         assert (StatusCode.CLAIM_SIGNATURE_OUTSIDE_VALIDITY in verdict.codes()) is not inside
 
 
-def test_an_icon_in_a_second_actions_assertion_is_checked_too(store: ManifestStore) -> None:
+@pytest.mark.parametrize("matches", [True, False], ids=["matching", "mismatching"])
+def test_an_icon_in_a_second_actions_assertion_is_checked_too(signer: Signer, matches: bool) -> None:
     """6.4 lets a manifest carry ``c2pa.actions.v2`` and ``c2pa.actions.v2__1``, and
-    15.10.3.2.3 obliges the icon check on each. We collected references from the base
-    label alone, so a poisoned icon in the second instance was never looked at -- while
-    ``_count_hard_bindings`` in the same file already counted ``__N`` instances. An
-    inconsistency inside one module, which is the kind that survives review.
+    15.10.3.2.3 requires the icon check on each.
 
-    The first assertion keeps the inception action so the manifest is otherwise sound
-    and the only thing under test is whether the second one's icon was read.
+    The first assertion keeps the inception action, so the second one's icon is the
+    only variable. The matching row is the control.
     """
-    label, other = ASSERTION_ACTIONS, f"{ASSERTION_ACTIONS}__1"
-    digest = hashlib.sha256(store.assertion_bytes[label]).digest()
-    links = store.claim["created_assertions"]
-    assert isinstance(links, list)
+    icon_box = _embedded_icon_box()
+    digest = hashlib.sha256(_jumbf.serialize_superbox(icon_box)[8:]).digest()
+    icon = _icon_reference("self#jumbf=c2pa.assertions/c2pa.icon", digest if matches else b"\x00" * 32)
 
-    poisoned: CborMap = {"name": "x", "icon": _widen(_icon(store, hash=b"\x00" * 32))}
-    claim = {
-        **store.claim,
-        "created_assertions": [*links, {"url": f"self#jumbf=c2pa.assertions/{other}", "hash": digest, "alg": "sha256"}],
-    }
-    tampered = dataclasses.replace(
-        store,
-        claim=claim,
-        assertions={
-            **store.assertions,
-            label: {"actions": [{"action": "c2pa.created", "digitalSourceType": DIGITAL_SOURCE_TYPE_TRAINED}]},
-            other: {"actions": [{"action": "c2pa.edited"}], "softwareAgents": [poisoned]},
-        },
-        assertion_bytes={**store.assertion_bytes, other: store.assertion_bytes[label]},
-    )
+    def add_second_actions(items: list[Assertion], _claim: dict[str, object]) -> None:
+        payload: CborMap = {"actions": [{"action": "c2pa.edited"}], "softwareAgents": [{"name": "x", "icon": icon}]}
+        items.append(Assertion(label=f"{ASSERTION_ACTIONS}__1", payload=payload))
 
-    verdict, ok = _verify._check_assertions(tampered, Verdict(state=Provenance.INVALID))
+    verdict = verify(_resigned(signer, add_second_actions, extra_assertions=(icon_box,)))
 
-    assert not ok
-    assert StatusCode.HASHED_URI_MISMATCH in verdict.codes()
+    assert verdict.state is (Provenance.VALID if matches else Provenance.INVALID)
+    assert (StatusCode.HASHED_URI_MISMATCH in verdict.codes()) is not matches
+    assert StatusCode.CLAIM_SIGNATURE_VALIDATED in verdict.codes()
 
 
 def _restore_manifest(original: ManifestStore, rebuild: Callable[[JumbfBox], tuple[tuple[bytes, bytes], ...]]) -> str:
     """Re-wrap a manifest store whose boxes have been rebuilt by ``rebuild``.
 
-    Returns marked text, so the result goes through the SELECTOR ENCODING and back --
-    which is the part these tests are about. The hard binding will not match; it never
-    gets that far, because the parse fails first and ``verify`` reports the parse's code.
+    Returns marked text, so the result goes through the selector encoding and back.
+    The claim is not re-signed and the hard binding does not match the new wrapper
+    length, so callers assert the one code their damage earns.
     """
-    from c2patxt import _jumbf
-    from c2patxt._extract import _reparse
-    from c2patxt._jumbf import parse_superbox
-    from c2patxt._selectors import build_wrapper
-
     store, _ = parse_superbox(original.raw)
     manifest, _ = _reparse(store.content[0][1])
     content = rebuild(manifest)
@@ -2078,23 +1853,19 @@ def _restore_manifest(original: ManifestStore, rebuild: Callable[[JumbfBox], tup
     ],
 )
 def test_verify_reports_the_specific_parse_code(signer: Signer, damage: str, expected: StatusCode) -> None:
-    """Every parse failure reaches public ``verify`` with its specific code.
+    """Each parse failure below reaches public ``verify`` with its specific code.
 
-    ``manifest.text.corruptedWrapper``
-    is 15.12.1.3.2's code for a wrapper with an "invalid version, algorithm, or manifest
-    length" -- damage to the selector run. Every case here is an intact wrapper around a
-    manifest that is wrong INSIDE, and reporting the carrier's code sends an investigator
-    hunting text corruption that is not there.
+    ``manifest.text.corruptedWrapper`` is 15.12.1.3.2's code for a wrapper with an
+    "invalid version, algorithm, or manifest length" -- damage to the selector run.
+    Every case here is an intact wrapper around a manifest that is wrong INSIDE, and
+    reporting the carrier's code sends an investigator hunting text corruption that is
+    not there.
 
     Driven through the public entry point. The parse-level tests in
     ``test_extract.py`` assert ``MarkCorruptError.code`` and are right to; this asserts
     the one thing they cannot, which is that the code survives the trip into a
     ``Verdict``.
     """
-    from c2patxt import _jumbf
-    from c2patxt._extract import _reparse
-    from c2patxt.manifest import ASSERTION_METADATA, LABEL_ASSERTION_STORE, LABEL_CLAIM
-
     original = extract(mark("Hello world.", signer))
     assert original is not None
 
@@ -2132,9 +1903,6 @@ def test_verify_reports_the_specific_parse_code(signer: Signer, damage: str, exp
 
 def _damage_store(store: JumbfBox, damage: str, metadata_label: str) -> JumbfBox:
     """Break one assertion inside the assertion store, in the way ``damage`` names."""
-    from c2patxt import _jumbf
-    from c2patxt._extract import _reparse
-
     rebuilt: list[tuple[bytes, bytes]] = []
     for tbox, payload in store.content:
         box, _ = _reparse(payload)
@@ -2146,65 +1914,6 @@ def _damage_store(store: JumbfBox, damage: str, metadata_label: str) -> JumbfBox
         if damage == "duplicate-label":
             rebuilt.append((tbox, _jumbf.serialize_superbox(box)[8:]))
     return JumbfBox(description=store.description, content=tuple(rebuilt))
-
-
-def test_a_second_hard_binding_is_rejected_by_the_store_check(store: ManifestStore) -> None:
-    """C2PA 15.10.1.2: "If there is more than one such assertion, the manifest shall be
-    rejected with a failure code of `assertion.multipleHardBindings`."
-
-    The second box is relabelled and re-serialized so the parsed store contains two
-    reachable hard bindings. The otherwise complete manifest isolates this rule from
-    the earlier required-assertion check.
-    """
-    from c2patxt import _jumbf
-    from c2patxt._extract import _reparse
-    from c2patxt._jumbf import DescriptionBox as Description
-    from c2patxt._jumbf import parse_superbox
-
-    label = ASSERTION_HASH_DATA
-    second = f"{label}__1"
-
-    original, _ = parse_superbox(store.raw)
-    manifest, _ = _reparse(original.content[0][1])
-
-    def labelled(payload: bytes, name: str) -> bool:
-        return _reparse(payload)[0].description.label == name
-
-    assertion_store, _ = _reparse(
-        next(payload for _, payload in manifest.content if labelled(payload, LABEL_ASSERTION_STORE))
-    )
-    binding, _ = _reparse(next(p for _, p in assertion_store.content if labelled(p, label)))
-    relabelled = _jumbf.serialize_superbox(
-        JumbfBox(
-            description=Description(uuid=binding.description.uuid, label=second, requestable=True),
-            content=binding.content,
-        )
-    )[8:]
-
-    links = store.claim["created_assertions"]
-    assert isinstance(links, list)
-    claim = {
-        **store.claim,
-        "created_assertions": [
-            *links,
-            {
-                "url": f"self#jumbf=c2pa.assertions/{second}",
-                "hash": hashlib.sha256(relabelled).digest(),
-                "alg": "sha256",
-            },
-        ],
-    }
-    tampered = dataclasses.replace(
-        store,
-        claim=claim,
-        assertions={**store.assertions, second: store.assertions[label]},
-        assertion_bytes={**store.assertion_bytes, second: relabelled},
-    )
-
-    verdict, ok = _verify._check_assertions(tampered, Verdict(state=Provenance.INVALID))
-
-    assert not ok
-    assert StatusCode.ASSERTION_MULTIPLE_HARD_BINDINGS in verdict.codes()
 
 
 @pytest.mark.parametrize(
@@ -2224,8 +1933,7 @@ def test_an_expired_intermediate_invalidates_the_mark(
     to the trust anchor**."
 
     The same two-certificate mark is valid while both carried certificates are inside
-    their windows and invalid after the intermediate expires. This drives the public
-    verdict rather than only the validity helper.
+    their windows and invalid after the intermediate expires.
     """
     signer = _signer_with_carried_intermediate(
         intermediate_not_after=datetime.datetime(2026, 2, 1, tzinfo=datetime.timezone.utc)
@@ -2259,8 +1967,6 @@ def test_an_expired_intermediate_invalidates_the_mark(
 
 def test_one_assertion_can_be_authenticated_under_two_hash_algorithms(signer: Signer) -> None:
     """C2PA 15.4.2 permits each hashed-URI map to select its hash algorithm."""
-    from c2patxt.manifest import hashed_uri
-
     url = f"self#jumbf=c2pa.assertions/{ASSERTION_AI_DISCLOSURE}"
 
     def add_sha384_link(items: list[Assertion], links: list[dict[str, object]]) -> None:
@@ -2291,19 +1997,23 @@ def test_an_external_claim_link_reports_outside_manifest_through_public_verify(s
     assert StatusCode.CLAIM_SIGNATURE_VALIDATED in verdict.codes()
 
 
+_MISSING_CLAIM_FIELD = "the claim is missing a field 15.6.2 requires"
+_MALFORMED_LINK_ARRAY = "created_assertions and gathered_assertions must each be a non-empty list of maps"
+
+
 @pytest.mark.parametrize(
-    "damage",
+    ("damage", "explanation"),
     [
-        "instanceID",
-        "signature",
-        "created_assertions",
-        "claim_generator_info",
-        "name",
-        "array",
-        "created-not-array",
-        "created-empty",
-        "created-item-not-map",
-        "gathered-not-array",
+        ("instanceID", _MISSING_CLAIM_FIELD),
+        ("signature", _MISSING_CLAIM_FIELD),
+        ("created_assertions", _MISSING_CLAIM_FIELD),
+        ("claim_generator_info", _MISSING_CLAIM_FIELD),
+        ("name", _MISSING_CLAIM_FIELD),
+        ("array", _MISSING_CLAIM_FIELD),
+        ("created-not-array", _MALFORMED_LINK_ARRAY),
+        ("created-empty", _MALFORMED_LINK_ARRAY),
+        ("created-item-not-map", _MALFORMED_LINK_ARRAY),
+        ("gathered-not-array", _MALFORMED_LINK_ARRAY),
     ],
     ids=[
         "instanceID",
@@ -2318,7 +2028,9 @@ def test_an_external_claim_link_reports_outside_manifest_through_public_verify(s
         "gathered-not-an-array",
     ],
 )
-def test_a_claim_with_a_missing_or_malformed_required_field_is_rejected(signer: Signer, damage: str) -> None:
+def test_a_claim_with_a_missing_or_malformed_required_field_is_rejected(
+    signer: Signer, damage: str, explanation: str
+) -> None:
     """C2PA 15.6.2 names four fields -- ``instanceID``, ``signature``,
     ``created_assertions``, ``claim_generator_info`` -- and says "If any are absent, then
     the claim shall be rejected with a failure code of `claim.malformed`". It adds: "If
@@ -2334,10 +2046,11 @@ def test_a_claim_with_a_missing_or_malformed_required_field_is_rejected(signer: 
     ``claim_generator_info`` as an ARRAY of generator-info-maps and ``claim-map-v2``
     declares a single map. We emit ``c2pa.claim.v2``, so an array is malformed here --
     and it is exactly what a producer written against the older schema would send.
-    """
-    from c2patxt import _cose, _fixpoint
-    from c2patxt.manifest import DEFAULT_HASH_ALGORITHM, hashed_uri
 
+    Both checks report ``claim.malformed``, so the explanation is what says which one
+    found the defect: a required field is absent, or a hashed-URI array has the wrong
+    shape.
+    """
     text = "Hello world."
     normalized = unicodedata.normalize("NFC", text)
     start = len(normalized.encode("utf-8"))
@@ -2392,7 +2105,7 @@ def test_a_claim_with_a_missing_or_malformed_required_field_is_rejected(signer: 
             return _test_wrapper(
                 boxes,
                 _cose._serialize_signed_claim(signed, pad=pad),
-                manifest_label="urn:c2pa:00000000-0000-4000-8000-000000000007",
+                manifest_label=_RESIGNED_MANIFEST_LABEL,
             )
 
         return assemble
@@ -2401,90 +2114,13 @@ def test_a_claim_with_a_missing_or_malformed_required_field_is_rejected(signer: 
     verdict = verify(normalized + wrapper)
 
     assert verdict.state is Provenance.INVALID
-    assert StatusCode.CLAIM_MALFORMED in verdict.codes()
+    assert [status.explanation for status in verdict.failure if status.code is StatusCode.CLAIM_MALFORMED] == [
+        explanation
+    ]
 
 
-@pytest.mark.parametrize(
-    ("declare", "state"),
-    [("gathered", Provenance.VALID), ("nowhere", Provenance.INVALID)],
-    ids=["declared-as-gathered", "declared-nowhere"],
-)
-def test_a_gathered_assertion_survives_the_wire(signer: Signer, declare: str, state: Provenance) -> None:
-    """A signed gathered-assertion link survives parsing and validation.
-
-    Both rows use the SAME assertion in the SAME store. Only the claim differs -- one
-    declares it in ``gathered_assertions``, the other declares it nowhere. So the test
-    isolates the field itself rather than the presence of an extra box, and a parse that
-    drops the field turns the first row into the second.
-    """
-    from c2patxt import _cose, _fixpoint
-    from c2patxt import manifest as manifest_module
-    from c2patxt.manifest import DEFAULT_HASH_ALGORITHM, hashed_uri
-    from tests.conftest import WHEN
-
-    text = "Hello world."
-    normalized = unicodedata.normalize("NFC", text)
-    start = len(normalized.encode("utf-8"))
-    digest = hashlib.sha256(normalized.encode("utf-8")).digest()
-    extra = Assertion(label="c2patxt.gathered", payload={"note": "from an ingredient"})
-
-    def prepare(exclusion_length: int) -> Callable[[int], str]:
-        required = [
-            manifest_module._actions_assertion(WHEN),
-            manifest_module._ai_disclosure_assertion(DISCLOSURE),
-            manifest_module._metadata_assertion(DISCLOSURE),
-            manifest_module._hash_data_assertion(
-                digest,
-                start,
-                exclusion_length,
-                algorithm=DEFAULT_HASH_ALGORITHM,
-                pad=b"",
-            ),
-        ]
-        flat = [*required, extra]
-        created = [hashed_uri(item.to_box(), f"self#jumbf=c2pa.assertions/{item.label}") for item in required]
-        payload: dict[str, object] = {
-            "instanceID": "xmp:iid:1",
-            "claim_generator_info": {"name": "c2patxt"},
-            "created_assertions": created,
-            "signature": "self#jumbf=c2pa.signature",
-            "alg": DEFAULT_HASH_ALGORITHM,
-        }
-        if declare == "gathered":
-            payload["gathered_assertions"] = [hashed_uri(extra.to_box(), f"self#jumbf=c2pa.assertions/{extra.label}")]
-
-        claim_bytes = _cbor.dumps(payload)
-        boxes = (
-            JumbfBox(
-                description=DescriptionBox(uuid=UUID_ASSERTION_STORE, label=LABEL_ASSERTION_STORE),
-                content=tuple((b"jumb", _jumbf.serialize_superbox(item.to_box())[8:]) for item in flat),
-            ),
-            JumbfBox(
-                description=DescriptionBox(uuid=UUID_CLAIM, label=LABEL_CLAIM),
-                content=((b"cbor", claim_bytes),),
-            ),
-        )
-        signed = _cose._prepare_signed_claim(signer, claim_bytes)
-
-        def assemble(pad: int) -> str:
-            return _test_wrapper(
-                boxes,
-                _cose._serialize_signed_claim(signed, pad=pad),
-                manifest_label="urn:c2pa:00000000-0000-4000-8000-000000000007",
-            )
-
-        return assemble
-
-    wrapper, _ = _fixpoint.solve(prepare)
-    verdict = verify(normalized + wrapper)
-
-    assert verdict.state is state
-    assert (StatusCode.ASSERTION_UNDECLARED in verdict.codes()) is (state is Provenance.INVALID)
-
-
-#: Each case re-signs a wire-legal manifest whose sole defect is the named rule; the
-#: binding, signature and certificate-validity checks otherwise succeed.
-_WIRE_DEFECTS = "wire defects"
+#: The manifest label ``_resigned`` writes, so a test can build a store-relative URI.
+_RESIGNED_MANIFEST_LABEL = "urn:c2pa:00000000-0000-4000-8000-000000000007"
 
 
 def _resigned(
@@ -2496,6 +2132,7 @@ def _resigned(
     excluded_prefix_ranges: tuple[tuple[int, int], ...] = (),
     gathered_labels: tuple[str, ...] = (),
     extra_assertions: tuple[JumbfBox, ...] = (),
+    unlinked_assertions: tuple[JumbfBox, ...] = (),
     mutate_links: Callable[[list[Assertion], list[dict[str, object]]], None] | None = None,
     signature_serializer: Callable[[Signer, bytes, int], bytes] | None = None,
 ) -> str:
@@ -2505,18 +2142,13 @@ def _resigned(
     encoded, so a test can change either and still get a document that parses, links,
     hash-matches and verifies its signature. Everything else about the mark is correct.
 
-    Built rather than embedded because ``embed()`` cannot emit any of these defects --
-    which is the point: a rule reachable only from a third party's manifest still has to
-    be driven from bytes.
+    ``extra_assertions`` are stored and linked; ``unlinked_assertions`` are stored with
+    no claim link. ``mutate_links`` edits the links in assertion order before they are
+    split into ``created_assertions`` and ``gathered_assertions``.
+
+    Built rather than embedded because ``embed()`` cannot emit any of these defects: a
+    rule reachable only from a third party's manifest still has to be driven from bytes.
     """
-    import hashlib
-    import unicodedata
-
-    from c2patxt import _cose
-    from c2patxt import manifest as manifest_module
-    from c2patxt.manifest import DEFAULT_HASH_ALGORITHM, hashed_uri
-    from tests.conftest import WHEN
-
     prefix_bytes = prefix.encode("utf-8")
     cursor = 0
     covered: list[bytes] = []
@@ -2588,11 +2220,13 @@ def _resigned(
         if gathered:
             payload["gathered_assertions"] = gathered
 
-        claim_bytes = _cbor.dumps(payload)  # pyright: ignore[reportArgumentType] -- hand-built claim, as the sibling e2e test
+        claim_bytes = _cbor.dumps(payload)
         boxes = (
             JumbfBox(
                 description=DescriptionBox(uuid=UUID_ASSERTION_STORE, label=LABEL_ASSERTION_STORE),
-                content=tuple((b"jumb", _jumbf.serialize_superbox(box)[8:]) for box in assertion_boxes),
+                content=tuple(
+                    (b"jumb", _jumbf.serialize_superbox(box)[8:]) for box in (*assertion_boxes, *unlinked_assertions)
+                ),
             ),
             JumbfBox(
                 description=DescriptionBox(uuid=UUID_CLAIM, label=LABEL_CLAIM),
@@ -2607,11 +2241,7 @@ def _resigned(
             else:
                 assert signed is not None
                 signature = _cose._serialize_signed_claim(signed, pad=pad)
-            return _test_wrapper(
-                boxes,
-                signature,
-                manifest_label="urn:c2pa:00000000-0000-4000-8000-000000000007",
-            )
+            return _test_wrapper(boxes, signature, manifest_label=_RESIGNED_MANIFEST_LABEL)
 
         return assemble
 
@@ -2632,8 +2262,6 @@ def _created_without_source_type(items: list[Assertion], _claim: dict[str, objec
 
 
 def _assertion_link(assertion: Assertion) -> dict[str, object]:
-    from c2patxt.manifest import hashed_uri
-
     return hashed_uri(assertion.to_box(), f"self#jumbf=c2pa.assertions/{assertion.label}")
 
 
@@ -3144,8 +2772,6 @@ def test_optional_remote_assertions_validate_without_network_retrieval(
 
 def test_related_assertions_can_name_a_hash_valid_opaque_assertion(signer: Signer) -> None:
     """15.10.3.2.3 resolves an assertion, not only a decoded CBOR or JSON value."""
-    from c2patxt.manifest import hashed_uri
-
     label = "c2patxt.related"
     opaque = JumbfBox(
         description=DescriptionBox(uuid=_jumbf.content_type_uuid(b"uuid"), label=label),
@@ -3294,24 +2920,55 @@ def test_an_additional_exclusion_is_informational_and_is_applied(signer: Signer)
     assert StatusCode.DATA_HASH_MATCH in verdict.codes()
 
 
-def _binding_without_hash(items: list[Assertion], _claim: dict[str, object]) -> None:
-    binding = items[3]
-    assert binding.label == ASSERTION_HASH_DATA
-    payload = binding.payload
-    assert _is_string_cbor_map(payload)
-    items[3] = Assertion(
-        label=binding.label,
-        payload={key: value for key, value in payload.items() if key != "hash"},
-    )
+#: Marks a data-hash row that removes the ``hash`` field rather than replacing it.
+_ABSENT = object()
 
 
-def test_a_signed_data_hash_without_hash_reports_mismatch(signer: Signer) -> None:
-    """15.12.1.1 gives an absent hash the mismatch code, not malformed."""
-    verdict = verify(_resigned(signer, _binding_without_hash))
+@pytest.mark.parametrize(
+    ("hash_value", "expected"),
+    [
+        (_ABSENT, StatusCode.DATA_HASH_MISMATCH),
+        (None, StatusCode.DATA_HASH_MALFORMED),
+        ("not bytes", StatusCode.DATA_HASH_MALFORMED),
+        (12, StatusCode.DATA_HASH_MALFORMED),
+        ([], StatusCode.DATA_HASH_MALFORMED),
+        ({}, StatusCode.DATA_HASH_MALFORMED),
+        (b"", StatusCode.DATA_HASH_MISMATCH),
+        (b"\x00" * 32, StatusCode.DATA_HASH_MISMATCH),
+    ],
+    ids=["absent", "null", "text", "integer", "array", "map", "empty-bytes", "wrong-digest"],
+)
+def test_an_absent_hash_field_is_a_mismatch_and_a_malformed_one_is_not(
+    signer: Signer, hash_value: object, expected: StatusCode
+) -> None:
+    """C2PA 15.12.1.1: "If the `hash` field is not present, then the manifest shall be
+    rejected with a failure code of `assertion.dataHash.mismatch`."
+
+    Absent and malformed are different conditions. An assertion with no ``hash`` is
+    well-formed and binds nothing, so the binding did not hold. A ``hash`` present as a
+    string, an integer, an array or a map has the wrong syntax, which is what
+    ``malformed`` describes.
+
+    ``empty-bytes`` and ``wrong-digest`` are the controls: both are well-typed, so both
+    reach the digest comparison. A branch keyed on truthiness instead of presence sends
+    ``null`` to ``mismatch``; one keyed on emptiness sends ``empty-bytes`` to
+    ``malformed``.
+    """
+
+    def replace_hash(items: list[Assertion], _claim: dict[str, object]) -> None:
+        binding = items[3]
+        assert binding.label == ASSERTION_HASH_DATA
+        payload = binding.payload
+        assert _is_string_cbor_map(payload)
+        changed: dict[str, object] = {key: value for key, value in payload.items() if key != "hash"}
+        if hash_value is not _ABSENT:
+            changed["hash"] = hash_value
+        items[3] = Assertion(label=binding.label, payload=changed)
+
+    verdict = verify(_resigned(signer, replace_hash))
 
     assert verdict.state is Provenance.INVALID
-    assert StatusCode.DATA_HASH_MISMATCH in verdict.codes()
-    assert StatusCode.DATA_HASH_MALFORMED not in verdict.codes()
+    assert [status.code for status in verdict.failure] == [expected, StatusCode.SIGNING_CREDENTIAL_UNTRUSTED]
     assert StatusCode.CLAIM_SIGNATURE_VALIDATED in verdict.codes()
 
 
@@ -3354,8 +3011,8 @@ def _unsupported_binding_algorithm(items: list[Assertion], _claim: dict[str, obj
 
 
 def _icon_reference(url: str, digest: bytes) -> CborMap:
-    """A hashed-uri-map for a generator icon. Distinct from ``_icon`` below, which
-    derives one from a real store; this one takes an arbitrary url and digest."""
+    """A hashed-uri-map with any url and digest. ``_icon`` above derives one from a
+    real store instead."""
     return {"url": url, "hash": digest, "alg": "sha256"}
 
 
@@ -3407,52 +3064,6 @@ def test_supplying_anchors_directly_is_refused_rather_than_ignored() -> None:
         VerifyContext(anchors=())  # pyright: ignore[reportCallIssue] -- that it is a call error IS the property
 
 
-def _with_assertion(store: ManifestStore, label: str, payload: _cbor.CborValue) -> ManifestStore:
-    """A store carrying ``label`` -> ``payload``, consistent the way a parse would leave it.
-
-    ``dataclasses.replace(store, assertions=...)`` alone produces a state
-    ``parse_manifest_store`` CANNOT: ``_parse_assertions`` derives ``assertions[label]``
-    by decoding ``assertion_bytes[label]``, so a decoded payload that disagrees with the
-    hashed bytes is unreachable from any input. Tests built that way prove a rule about
-    a manifest nobody can send.
-
-    This rebuilds three of them together -- the assertion superbox, its raw bytes, and
-    the claim's hashed-uri link -- so those three agree with each other the way a parse
-    would leave them. The link is added or replaced by label, so the caller does not have
-    to know whether the assertion already existed.
-
-    ``raw`` AND ``claim_bytes`` ARE LEFT STALE: ``raw`` still holds the untampered store and ``claim_bytes``
-    still decodes to the ORIGINAL claim.
-
-    That is safe for ``_check_assertions``, which reads ``claim``, ``assertions``,
-    ``assertion_bytes`` and ``manifest_label`` and nothing else. It is NOT safe for
-    ``verify()`` or ``_check_signature``, which read ``claim_bytes`` -- a store built here
-    and routed through either would silently be checked against the original claim, and
-    would pass. Use :func:`_resigned` when the property under test involves the
-    signature or the wire.
-    """
-    from c2patxt import _jumbf
-    from c2patxt.manifest import Assertion
-
-    box = Assertion(label=label, payload=payload).to_box()
-    raw = _jumbf.serialize_superbox(box)[8:]
-    url = f"self#jumbf=c2pa.assertions/{label}"
-
-    links = store.claim["created_assertions"]
-    assert isinstance(links, list)
-    kept = [link for link in links if not (isinstance(link, dict) and link.get("url") == url)]
-    claim = {
-        **store.claim,
-        "created_assertions": [*kept, {"url": url, "hash": hashlib.sha256(raw).digest(), "alg": "sha256"}],
-    }
-    return dataclasses.replace(
-        store,
-        claim=claim,
-        assertions={**store.assertions, label: payload},
-        assertion_bytes={**store.assertion_bytes, label: raw},
-    )
-
-
 def _without_hard_binding(items: list[Assertion], _claim: dict[str, object]) -> None:
     items[:] = [item for item in items if item.label != ASSERTION_HASH_DATA]
 
@@ -3468,60 +3079,31 @@ def test_a_claim_with_no_hard_binding_uses_the_dedicated_claim_status(signer: Si
 
 
 @pytest.mark.parametrize("url", ["self#jumbf=c2pa.databoxes/c2pa.icon", "self#jumbf=c2pa.databoxes/"])
-def test_an_unresolved_data_box_icon_is_missing(store: ManifestStore, url: str) -> None:
+def test_an_unresolved_data_box_icon_is_missing(signer: Signer, url: str) -> None:
+    """15.10.3.3: a local destination that cannot be located is ``hashedURI.missing``.
+
+    This package resolves only assertion-store URIs, so a ``c2pa.databoxes`` icon in a
+    software agent names nothing it can find.
+    """
     icon: CborMap = {"url": url, "hash": b"\x00" * 32, "alg": "sha256"}
-    payload: CborMap = {
-        "actions": [
-            {"action": "c2pa.created", "digitalSourceType": _SRC, "softwareAgent": {"name": "agent", "icon": icon}}
-        ]
-    }
 
-    verdict, accepted = _verify._check_assertions(
-        _with_assertion(store, ASSERTION_ACTIONS, payload), Verdict(state=Provenance.INVALID)
-    )
+    def agent_with_icon(items: list[Assertion], _claim: dict[str, object]) -> None:
+        _set_actions(
+            items,
+            [
+                {
+                    "action": "c2pa.created",
+                    "digitalSourceType": DIGITAL_SOURCE_TYPE_TRAINED,
+                    "softwareAgent": {"name": "agent", "icon": icon},
+                }
+            ],
+        )
 
-    assert not accepted
+    verdict = verify(_resigned(signer, agent_with_icon))
+
+    assert verdict.state is Provenance.INVALID
     assert StatusCode.HASHED_URI_MISSING in verdict.codes()
-
-
-def test_a_second_actions_assertion_may_not_smuggle_another_inception(store: ManifestStore) -> None:
-    """18.15.2: "The full set of actions assertions in a C2PA Manifest shall contain no
-    more than one action whose type is either `c2pa.created` or `c2pa.opened`."
-
-    The later assertion carries a second ``c2pa.created``. Its optional metadata does
-    not change the rule: the full set of actions assertions may contain only one
-    inception action.
-    """
-    good: CborMap = {"actions": [{"action": "c2pa.created", "digitalSourceType": _SRC}]}
-    bare: CborMap = {"actions": [{"action": "c2pa.created"}]}
-
-    tampered = _with_assertion(_with_assertion(store, ASSERTION_ACTIONS, good), f"{ASSERTION_ACTIONS}__1", bare)
-    verdict, accepted = _verify._check_assertions(tampered, Verdict(state=Provenance.INVALID))
-
-    assert not accepted
-    assert StatusCode.ASSERTION_ACTION_MALFORMED in verdict.codes()
-
-
-def test_a_claim_missing_a_required_field_says_which_check_found_it(store: ManifestStore) -> None:
-    """``_claim_malformed`` runs before ``_assertion_links``, and moving it after survived
-    -- because BOTH paths return ``claim.malformed`` and no test read the EXPLANATION.
-
-    The two are different diagnoses of the same code: 15.6.2's required-field check says
-    a field the claim must carry is absent, while the link parse says
-    ``created_assertions`` is not a non-empty list of maps. An operator handed the second
-    for a claim that simply has no ``created_assertions`` key looks at the array's SHAPE
-    rather than at its absence.
-
-    ``Verdict`` carries the explanation precisely so a code can be narrowed in prose;
-    asserting only the code leaves that channel untested.
-    """
-    broken = {key: value for key, value in store.claim.items() if key != "created_assertions"}
-
-    verdict, ok = _verify._check_assertions(dataclasses.replace(store, claim=broken), Verdict(state=Provenance.INVALID))
-
-    assert not ok
-    explanations = [status.explanation for status in verdict.failure]
-    assert "the claim is missing a field 15.6.2 requires" in explanations
+    assert StatusCode.CLAIM_SIGNATURE_VALIDATED in verdict.codes()
 
 
 @pytest.mark.parametrize(
@@ -3534,23 +3116,15 @@ def test_a_trust_evaluator_that_raises_yields_untrusted_not_a_crash(
 ) -> None:
     """``verify`` promises: "Never raises for absent, corrupt or invalid marks."
 
-    A trust evaluator is caller-supplied and may wrap a backend that raises. The seam
-    must not break the package's central promise when that happens.
+    A trust evaluator is caller-supplied and may wrap a backend that raises. The
+    evaluator runs only after a valid signature and with anchors supplied, so only a
+    test that reaches that point can see the exception.
 
-    IT FIRED ONLY ON THE SIGNATURE-VALID PATH WITH ANCHORS SUPPLIED, which is the exact
-    asymmetry ``VerifyContext.anchors_pem`` was rewritten to remove -- "a bomb that fires
-    only on the happy path". The same defect, one call deeper, reintroduced by the seam.
-
-    AN UNREACHABLE ANCHOR IS A VERDICT, NOT AN ERROR. That is the whole point of the
-    four-state model: ``signingCredential.untrusted`` is a normal answer, and a validator
-    that cannot chain a credential has learned something rather than failed. So the
-    exception is caught and mapped to untrusted.
-
-    IT IS NOT SWALLOWED. The explanation carries the evaluator's exception, so a
-    ``TypeError`` from a buggy evaluator appears in the verdict rather than vanishing
-    into a bare "untrusted" -- which is why the parametrization includes one.
+    An unreachable anchor is a verdict, not an error: ``signingCredential.untrusted`` is
+    a normal answer, so the exception maps to untrusted. It is not swallowed: the
+    explanation names the exception type, which is why one row is a ``TypeError`` from
+    a buggy evaluator.
     """
-    from cryptography.hazmat.primitives.serialization import Encoding
 
     class Raising:
         def is_trusted(self, chain: list[x509.Certificate], anchors: list[x509.Certificate]) -> bool:
@@ -3567,8 +3141,8 @@ def test_a_trust_evaluator_that_raises_yields_untrusted_not_a_crash(
 
 
 def test_a_serialized_store_labelled_c2pa_actions_v1_is_accepted(signer: Signer) -> None:
-    """Every clause names both action labels. 15.10.3.2.3 opens "If the assertion's label is
-    c2pa.actions or c2pa.actions.v2"; Table 7 lists them as one row; 5.1 says a
+    """The specification names both action labels. 15.10.3.2.3 opens "If the assertion's
+    label is c2pa.actions or c2pa.actions.v2"; Table 7 lists them as one row; 5.1 says a
     deprecated construct "can be read, but never written", and we still emit v2 only.
 
     The fixture is serialized and signed before public extraction and verification, so
@@ -3641,26 +3215,25 @@ def test_actions_v1_rejects_the_v2_plural_ingredient_field(signer: Signer) -> No
     assert StatusCode.CLAIM_SIGNATURE_VALIDATED in verdict.codes()
 
 
-def test_an_unlinked_second_hard_binding_is_undeclared_not_multiple(store: ManifestStore) -> None:
+def test_an_unlinked_second_hard_binding_is_undeclared_not_multiple(signer: Signer) -> None:
     """C2PA 15.10.1.2 counts the hard bindings the claim links.
 
     An unlinked ``c2pa.hash.data__1`` is ``assertion.undeclared``. Two linked bindings
-    are ``assertion.multipleHardBindings``.
+    are ``assertion.multipleHardBindings``, held by
+    ``test_a_wire_legal_manifest_reports_its_defect_through_verify``.
     """
-    smuggled = dataclasses.replace(
-        store,
-        assertion_bytes={**store.assertion_bytes, f"{ASSERTION_HASH_DATA}__1": b"not linked by the claim"},
-    )
-    verdict, accepted = _verify._check_assertions(smuggled, Verdict(state=Provenance.INVALID))
+    unlinked = Assertion(
+        label=f"{ASSERTION_HASH_DATA}__1",
+        payload={"exclusions": [{"start": 0, "length": 1}], "alg": "sha256", "hash": b"\x00" * 32, "pad": b""},
+    ).to_box()
 
-    assert not accepted
-    assert StatusCode.ASSERTION_UNDECLARED in verdict.codes(), "an unlinked assertion is undeclared, whatever its type"
-    assert StatusCode.ASSERTION_MULTIPLE_HARD_BINDINGS not in verdict.codes()
+    verdict = verify(_resigned(signer, _unchanged, unlinked_assertions=(unlinked,)))
 
-
-def _rfc9052_sig_structure(protected: bytes, payload: bytes) -> bytes:
-    """RFC 9052 4.4, encoded by the independent test-only CBOR implementation."""
-    return cbor2.dumps(["Signature1", protected, b"", payload], canonical=True)
+    assert verdict.state is Provenance.INVALID
+    assert [status.code for status in verdict.failure] == [
+        StatusCode.ASSERTION_UNDECLARED,
+        StatusCode.SIGNING_CREDENTIAL_UNTRUSTED,
+    ]
 
 
 def _mark_with_cose_algorithm(
@@ -3672,8 +3245,6 @@ def _mark_with_cose_algorithm(
     certificate: x509.Certificate | None = None,
 ) -> str:
     """Build a signed mark the deliberately Ed25519-only producer cannot emit."""
-    from c2patxt.manifest import _prepare_manifest, _serialize_prepared_manifest
-
     normalized = unicodedata.normalize("NFC", text)
     encoded = normalized.encode("utf-8")
     if certificate is None:
@@ -3695,9 +3266,6 @@ def _mark_with_cose_algorithm(
             when=WHEN,
             generator_name="C2PA signature-algorithm test fixture",
         )
-        # Do not sign the verifier's own Sig_structure implementation. If that helper
-        # and verification share the same defect, a round trip stays green. RFC 9052's
-        # literal four-element structure is encoded by cbor2 instead.
         to_be_signed = _rfc9052_sig_structure(protected, prepared.claim_bytes)
         if isinstance(private_key, ec.EllipticCurvePrivateKey):
             assert hash_algorithm is not None
@@ -3901,9 +3469,6 @@ def test_signature_failures_keep_their_15_7_categories(
     code, so Table 4's ``general.error`` is the narrow fallback for an error not listed
     elsewhere.
     """
-    from c2patxt import _cose
-    from c2patxt._extract import _reparse
-
     original = extract(mark("Hello world.", signer))
     assert original is not None
 
@@ -3963,10 +3528,8 @@ def test_signature_failures_keep_their_15_7_categories(
         assert StatusCode.CLAIM_SIGNATURE_MISMATCH not in verdict.codes()
 
 
-def test_an_expired_credential_explains_which_rule_and_when(signing_key: Ed25519PrivateKey) -> None:
-    """The failure explains the certificate index, validity window and validation time."""
-    import datetime
-
+def test_an_expired_credential_explains_which_certificate_and_rule(signing_key: Ed25519PrivateKey) -> None:
+    """The failure names the certificate and the 15.8 rule it broke."""
     expired = build_certificate(
         signing_key,
         not_before=datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc),
@@ -3978,8 +3541,9 @@ def test_an_expired_credential_explains_which_rule_and_when(signing_key: Ed25519
 
     verdict = verify(text, context=VerifyContext(now=datetime.datetime(2026, 6, 1, tzinfo=datetime.timezone.utc)))
 
-    assert StatusCode.CLAIM_SIGNATURE_OUTSIDE_VALIDITY in verdict.codes()
-    explanations = [status.explanation for status in verdict.failure if status.explanation]
-    assert any("validity period" in text for text in explanations), (
-        f"the outsideValidity status carries no explanation: {explanations}"
-    )
+    assert [(status.code, status.explanation) for status in verdict.failure] == [
+        (
+            StatusCode.CLAIM_SIGNATURE_OUTSIDE_VALIDITY,
+            "the signing certificate is outside its validity period at validation time (15.8)",
+        )
+    ]
