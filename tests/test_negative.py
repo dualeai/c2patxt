@@ -18,9 +18,15 @@ must defend.
 
 from __future__ import annotations
 
+import dataclasses
+from collections.abc import Callable
+
+import cryptography
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding
+from cryptography.x509.oid import ExtensionOID
 
 from c2patxt import (
     C2paTextError,
@@ -47,7 +53,7 @@ from c2patxt.constants import (
     VS_LOW_BASE,
 )
 from c2patxt.signing import Signer
-from tests.conftest import build_certificate, mark
+from tests.conftest import EMPTY_SEQUENCE_DER, build_certificate, mark
 
 
 @pytest.fixture(scope="session")
@@ -820,7 +826,8 @@ def test_a_credential_that_will_not_parse_yields_a_verdict_not_an_exception(
     """The end-to-end form: attacker-controlled text whose ``x5chain`` carries a
     certificate ``cryptography`` refuses to read.
 
-    An empty ``ExtKeyUsageSyntax`` is legal to build and illegal to parse. Because
+    An empty ``ExtKeyUsageSyntax`` is illegal to parse; the fixture writes its DER
+    directly, because cryptography 51 also refuses to build one. Because
     extensions are parsed lazily, the public verifier must translate the failure to
     ``signingCredential.invalid``.
     """
@@ -832,6 +839,113 @@ def test_a_credential_that_will_not_parse_yields_a_verdict_not_an_exception(
 
     assert verdict.state is Provenance.INVALID
     assert StatusCode.SIGNING_CREDENTIAL_INVALID in verdict.codes()
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _RawChainSigner(Signer):
+    """A ``Signer`` whose ``x5chain`` header carries ``raw`` DER, not ``certificates``.
+
+    cryptography 51 refuses to load some certificates below, so they cannot be
+    ``Certificate`` objects. ``certificates`` holds a conforming stand-in with the same
+    key and validity; ``embed`` reads it for the validity check only.
+    """
+
+    raw: tuple[bytes, ...] = ()
+
+    def x5chain(self) -> list[bytes]:
+        return list(self.raw)
+
+
+def _with_extension(extension_oid: x509.ObjectIdentifier, value: bytes) -> Callable[[Ed25519PrivateKey], bytes]:
+    """A ``build_certificate`` leaf plus one extension with the DER ``value`` written as given."""
+
+    def build(key: Ed25519PrivateKey) -> bytes:
+        extension = x509.UnrecognizedExtension(extension_oid, value)
+        return build_certificate(key, extra_extensions=(extension,)).public_bytes(Encoding.DER)
+
+    return build
+
+
+def _with_organization_string(tag: int, value: bytes) -> Callable[[Ed25519PrivateKey], bytes]:
+    """A ``build_certificate`` leaf whose Organization (subject and issuer) is ``value`` under ``tag``.
+
+    cryptography 51 refuses to build the faulty strings, so the leaf is built with a
+    UTF8String of the same length and its DER edited. No DER length changes, and the
+    TBS is signed again, so the certificate signature still verifies.
+    """
+
+    def build(key: Ed25519PrivateKey) -> bytes:
+        placeholder = "x" * len(value)
+        certificate = build_certificate(key, organization_name=placeholder)
+        der = certificate.public_bytes(Encoding.DER)
+        tbs = certificate.tbs_certificate_bytes
+        utf8_string = 0x0C
+        old = bytes([utf8_string, len(value)]) + placeholder.encode()
+        assert tbs.count(old) == 2  # subject and issuer
+        edited = tbs.replace(old, bytes([tag, len(value)]) + value)
+        # An Ed25519 certificate ends with its 64-byte signature value.
+        return der.replace(tbs, edited)[:-64] + key.sign(edited)
+
+    return build
+
+
+_IA5_STRING = 0x16
+_NUMERIC_STRING = 0x12
+#: GeneralNames holding one dNSName, by hand: SEQUENCE (0x30, 13 bytes) of [2] IMPLICIT
+#: IA5String (0x82, 11 bytes) "example.com".
+_ONE_DNS_NAME_DER = bytes([0x30, 0x0D, 0x82, 0x0B]) + b"example.com"
+
+#: Leaf builders, and whether cryptography 51 refuses the leaf. 51.0.0 refuses the five
+#: faulty ones: its changelog names the empty subjectAltName and
+#: issuerAltName (RFC 5280 4.2.1.6 and 4.2.1.7: SIZE (1..MAX)), non-ASCII IA5String and
+#: non-digit NumericString values. The empty certificatePolicies (RFC 5280 4.2.1.4:
+#: SIZE (1..MAX)) fails because 51's lazy parse calls the constructor it changed.
+#: Earlier majors read all five. Each route also builds one control leaf that 51 reads
+#: (the IA5String and NumericString controls still break RFC 5280, which allows neither
+#: type in organizationName), so a fault's INVALID cannot come from the route itself.
+_LEAVES: dict[str, tuple[Callable[[Ed25519PrivateKey], bytes], bool]] = {
+    "plain": (lambda key: build_certificate(key).public_bytes(Encoding.DER), False),
+    "subjectAltName-with-a-name": (_with_extension(ExtensionOID.SUBJECT_ALTERNATIVE_NAME, _ONE_DNS_NAME_DER), False),
+    "empty-subjectAltName": (_with_extension(ExtensionOID.SUBJECT_ALTERNATIVE_NAME, EMPTY_SEQUENCE_DER), True),
+    "empty-issuerAltName": (_with_extension(ExtensionOID.ISSUER_ALTERNATIVE_NAME, EMPTY_SEQUENCE_DER), True),
+    "empty-certificatePolicies": (_with_extension(ExtensionOID.CERTIFICATE_POLICIES, EMPTY_SEQUENCE_DER), True),
+    "ascii-IA5String": (_with_organization_string(_IA5_STRING, b"Acme ex"), False),
+    "non-ascii-IA5String": (_with_organization_string(_IA5_STRING, "Acme \u00e9".encode()), True),
+    "digits-in-NumericString": (_with_organization_string(_NUMERIC_STRING, b"1234 56"), False),
+    "letter-in-NumericString": (_with_organization_string(_NUMERIC_STRING, b"1234 AB"), True),
+}
+
+_CRYPTOGRAPHY_REFUSES_THEM = int(cryptography.__version__.split(".", 1)[0]) >= 51
+
+
+@pytest.mark.parametrize("leaf", list(_LEAVES))
+def test_verdict_on_a_certificate_cryptography_51_refuses(signing_key: Ed25519PrivateKey, leaf: str) -> None:
+    """Text signed with a faulty leaf is VALID before cryptography 51 and INVALID on it.
+
+    c2patxt reads certificates with cryptography and makes no X.509 check of its own
+    for these faults, so the verdict follows the installed major. ``pyproject.toml``
+    admits majors by allowlist for this reason: this test fails when a new major moves
+    the verdict, instead of the change reaching a verifier unseen.
+
+    The INVALID case must name an unreadable leaf: a broken certificate signature also
+    yields ``signingCredential.invalid``, for another reason.
+    """
+    build, faulty = _LEAVES[leaf]
+    signer = _RawChainSigner(
+        private_key=signing_key,
+        certificates=(build_certificate(signing_key),),
+        allow_nonconformant=True,
+        raw=(build(signing_key),),
+    )
+
+    verdict = verify(mark("Hello world.", signer))
+
+    codes = [status.code for status in verdict.failure]
+    if faulty and _CRYPTOGRAPHY_REFUSES_THEM:
+        assert (verdict.state, codes) == (Provenance.INVALID, [StatusCode.SIGNING_CREDENTIAL_INVALID])
+        assert "not a readable certificate" in (verdict.failure[0].explanation or "")
+    else:
+        assert (verdict.state, codes) == (Provenance.VALID, [StatusCode.SIGNING_CREDENTIAL_UNTRUSTED])
 
 
 def test_the_instance_convention_requires_digits_after_the_double_underscore() -> None:

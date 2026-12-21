@@ -136,7 +136,6 @@ provenance. They do not change the cryptographic profile of a marked document.
   ```console
   $ python -c "from importlib.metadata import requires; \
       print([r for r in requires('c2patxt') if 'extra ==' not in r])"
-  ['cryptography~=48.0']
   ```
 
   The optional `[trust]` extra preserves the published install contract and currently

@@ -23,7 +23,7 @@ from c2patxt.trust import (
     load_anchors,
 )
 from c2patxt.verdict import Provenance
-from tests.conftest import build_certificate
+from tests.conftest import build_certificate, eku_extension
 
 _PssHash = hashes.SHA224 | hashes.SHA256 | hashes.SHA384 | hashes.SHA512
 
@@ -207,7 +207,7 @@ def _build(
             critical=subject_key_identifier_critical,
         )
     if ekus is not None:
-        builder = builder.add_extension(x509.ExtendedKeyUsage(ekus), critical=False)
+        builder = builder.add_extension(eku_extension(ekus), critical=False)
     return builder.sign(issuer_key or key, None)
 
 
@@ -794,7 +794,8 @@ def test_basic_constraints_may_be_absent_entirely(signing_key: Ed25519PrivateKey
 def test_an_unparseable_extension_set_is_a_profile_violation_not_a_crash(signing_key: Ed25519PrivateKey) -> None:
     """14.5.1.1 says the EKU extension "shall be present and NON-EMPTY". RFC 5280
     declares ``ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId``, so an
-    empty one is legal to BUILD and illegal to READ.
+    empty one is illegal to READ. The fixture writes its DER directly
+    (``conftest.eku_extension``): cryptography 51 also refuses to BUILD one.
 
     ``cryptography`` parses extensions LAZILY, so one malformed extension poisons the
     whole set: the first ``get_extension_for_class`` raises whichever extension it asks

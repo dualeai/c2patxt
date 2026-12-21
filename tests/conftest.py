@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import uuid
+from collections.abc import Sequence
 
 import pytest
 from cryptography import x509
@@ -17,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.types import CertificateIssuerPrivateKeyTypes
 from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.serialization import Encoding
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import ExtensionOID, NameOID
 
 from c2patxt import EmbedContext, embed
 from c2patxt.signing import C2PA_CLAIM_SIGNING_EKU, Disclosure, ModelType, Signer
@@ -25,6 +26,23 @@ from c2patxt.signing import C2PA_CLAIM_SIGNING_EKU, Disclosure, ModelType, Signe
 # Fixed so certificates are byte-stable across runs; nothing here is time-sensitive.
 _NOT_BEFORE = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
 _NOT_AFTER = datetime.datetime(2046, 1, 1, tzinfo=datetime.timezone.utc)
+
+#: DER of an empty SEQUENCE: tag 0x30, length 0.
+EMPTY_SEQUENCE_DER = b"\x30\x00"
+
+
+def eku_extension(oids: Sequence[x509.ObjectIdentifier]) -> x509.ExtendedKeyUsage | x509.UnrecognizedExtension:
+    """The EKU extension for ``oids``, including the empty one RFC 5280 forbids.
+
+    RFC 5280 4.2.1.12 declares ``ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX)``, so an
+    empty EKU is a nonconforming certificate the validator must survive. cryptography
+    51 refuses ``ExtendedKeyUsage([])`` at construction, so the empty case writes the
+    extension value directly. On cryptography 48 both routes emit the same certificate
+    bytes.
+    """
+    if oids:
+        return x509.ExtendedKeyUsage(oids)
+    return x509.UnrecognizedExtension(ExtensionOID.EXTENDED_KEY_USAGE, EMPTY_SEQUENCE_DER)
 
 
 class RecordingTrustEvaluator:
@@ -68,6 +86,7 @@ def build_certificate(
     issuer_name: str | None = None,
     authority_key_identifier: bool = False,
     organization_name: str | None = None,
+    extra_extensions: tuple[x509.ExtensionType, ...] = (),
 ) -> x509.Certificate:
     """Build a self-signed Ed25519 certificate.
 
@@ -110,6 +129,8 @@ def build_certificate(
         self-signed certificates may carry it.
     ``organization_name``
         add an Organization to the subject and, when self-signed, the issuer.
+    ``extra_extensions``
+        append further extensions, non-critical, after the profile ones.
     """
     builder = (
         x509.CertificateBuilder()
@@ -139,6 +160,7 @@ def build_certificate(
         key_cert_sign,
         extra_ekus,
         extended_key_usage is not None,
+        extra_extensions,
     )
     if not conformant and any(varied):
         msg = "conformant=False ignores the profile knobs; build a conformant certificate and vary it instead"
@@ -148,9 +170,7 @@ def build_certificate(
         ekus = [C2PA_CLAIM_SIGNING_EKU.dotted_string, *extra_ekus] if extended_key_usage is None else extended_key_usage
         if basic_constraints:
             builder = builder.add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-        builder = builder.add_extension(
-            x509.ExtendedKeyUsage([x509.ObjectIdentifier(oid) for oid in ekus]), critical=False
-        )
+        builder = builder.add_extension(eku_extension([x509.ObjectIdentifier(oid) for oid in ekus]), critical=False)
         # Added SECOND so key_usage=False simply skips it. CertificateBuilder is
         # append-only, so "absent" has to mean "never added" -- and 14.5.1.1
         # distinguishes absent from present-but-wrong, so the case must be real.
@@ -174,6 +194,8 @@ def build_certificate(
                 x509.AuthorityKeyIdentifier.from_issuer_public_key(private_key.public_key()),  # pyright: ignore[reportArgumentType] -- Ed25519 is one of the accepted key types
                 critical=False,
             )
+        for extension in extra_extensions:
+            builder = builder.add_extension(extension, critical=False)
     else:
         builder = builder.add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
 
