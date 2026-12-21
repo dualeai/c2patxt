@@ -25,17 +25,16 @@ CBOR". `tests/test_cbor.py` names both and says why.
 ## Why this repository and not `cbor/test-vectors`
 
 The older `cbor/test-vectors` is unmaintained since 2019-08-07 and ships **no licence
-file at all**, which makes it legally unvendorable however good the data is. That is
-the cautionary precedent this directory exists to avoid.
+file at all**, so we cannot legally vendor it.
 
 ## Scope
 
 These cover CBOR generally. They do **not** cover RFC 8949 §4.2.1 deterministic
 encoding, which C2PA §10.1 and §18.1 require producers to emit. The codec's default
 mode enforces that subset; claim, assertion and COSE validation use its well-formed
-input mode and authenticate the received bytes. `streaming` supplies the
-indefinite-length half of the strict-mode cases. Vectors for bytewise map ordering and
-shortest-form lengths are local because the upstream `rfc8949-appendixA`, `rfc8949`
-and `spike` directories do not carry them.
+input mode and authenticate the received bytes. `streaming` supplies the default mode's
+indefinite-length cases. Vectors for bytewise map ordering and shortest-form lengths
+are local because the upstream `rfc8949-appendixA`, `rfc8949` and `spike` directories
+do not carry them.
 
 Refresh with `make download-vectors`.

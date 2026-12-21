@@ -2,8 +2,8 @@
 
 This folder holds wire-format conformance vectors for C2PA Technical Specification 2.4
 (2026-04-01), HTML build `c7e55d5a`, Annex A.8, "Embedding Manifests into Unstructured
-Text". We wrote the records ourselves from the A.8 rules, so that an implementation in
-any language can test its wire format against them.
+Text". We wrote the records from the A.8 rules, so that an implementation in any
+language can test its wire format against them.
 
 A.8 calls the run of characters that carries a manifest (U+FEFF, then variation
 selectors) the *wrapper*. The c2patxt [README](../../README.md) calls it the *mark*;
@@ -11,9 +11,8 @@ this page and the vector file use A.8's word.
 
 The vector file is [`A8ConformanceTest-2.0.0.txt`](A8ConformanceTest-2.0.0.txt), under
 CC0. You can read it without any c2patxt code. Its header gives the C2PA wire rules (1
-to 8) and the flag vocabulary. It also gives one local security policy that A.8 does
-not state, rule 9: a corrupt wrapper earlier in the text does not hide a later intact
-one.
+to 8), the flag vocabulary, and rule 9, a local security policy that A.8 does not
+state: a corrupt wrapper earlier in the text does not hide a later intact one.
 
 ## What the vectors cover
 
@@ -24,7 +23,7 @@ manifest's length), the mapping from bytes to variation selectors, detection, an
 malformed input.
 
 The manifest's contents, the hash of the text (C2PA's *hard binding*) and signatures
-need a signing key, so c2patxt's own test suite covers them rather than the vectors.
+need a signing key, so c2patxt's own test suite covers them, not the vectors.
 `tests/test_vector_file.py::test_the_signed_manifest_bytes_are_exactly_what_they_were`
 pins the SHA-256 of one signed manifest built from fixed inputs.
 
@@ -51,16 +50,15 @@ the text to NFC and builds and signs the manifest; a record leaves those steps o
 its text need not be in NFC.
 
 The data is US-ASCII, with no byte-order mark. The invisible characters under test
-appear only as hex, so an editor or review tool cannot change them unseen. Unicode's
-`NormalizationTest.txt` follows the same rule.
+appear only as hex, so an editor or review tool cannot change them unseen.
 `tests/test_vector_file.py::test_data_portion_is_pure_ascii` and
 `tests/test_vector_file.py::test_file_has_no_byte_order_mark` check it.
 
 ## Licence
 
 The vector file is CC0 1.0; see [LICENSE](LICENSE). That is more permissive than
-c2patxt's Apache-2.0 on purpose, so that any implementation under any licence can copy
-it without owing attribution.
+c2patxt's Apache-2.0 on purpose: any implementation under any licence can copy it
+without attribution.
 
 `cbor/` (BSD-2-Clause) and `cose/` (Unlicense) keep their upstream licences; see
 [cbor/PROVENANCE.md](cbor/PROVENANCE.md) and [cose/PROVENANCE.md](cose/PROVENANCE.md).
@@ -79,9 +77,9 @@ retired record stays in the file as a commented-out line that says why.
 - **PATCH**: comments or flags only; data bytes unchanged.
 
 Vector file 2.0.0 ships with c2patxt v0.2.0, whose signed manifest bytes differ from
-v0.1.x. The records in 2.0.0 hold the same data as those in 1.2.1, which shipped with
-v0.1.2; only comments changed. The vector file's major version moved with c2patxt so
-that a consumer can pin both at one boundary.
+v0.1.x. Its records hold the same data as 1.2.1, which shipped with v0.1.2; only
+comments changed. The major version moved with c2patxt so that a consumer can pin both
+at one boundary.
 
 ## Changing the file
 
