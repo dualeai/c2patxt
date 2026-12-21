@@ -1,16 +1,20 @@
 """Public exception hierarchy.
 
-The four public operations use three result channels:
+How the public functions report each outcome:
 
-===================================  ==================================
-Absence of a mark                    return value (``None`` / ``UNMARKED``)
-A wrapper is present but unparseable **raises** ``MarkCorruptError``
-A manifest parses but fails to verify a ``Verdict`` carrying status codes
-===================================  ==================================
-
-Validation failures use status-bearing verdicts so callers can inspect a parsed,
-rejected manifest. Absence is not an exception because unmarked text is a normal
-input.
+- No mark: ``extract`` and ``locate`` return ``None``, ``strip`` returns the text
+  unchanged, and ``verify`` returns ``UNMARKED``. Most text is unmarked, so absence
+  is never an exception.
+- A wrapper whose magic matches but whose header is malformed, and no valid wrapper
+  beside it: ``embed``, ``extract``, ``locate`` and ``strip`` raise
+  ``MarkCorruptError``; ``verify`` returns ``INVALID`` with the same status code.
+- More than one valid wrapper: ``extract`` raises ``MarkCorruptError``
+  (``manifest.text.multipleWrappers``); ``verify`` keeps the wrapper the signed
+  exclusion names, and returns ``INVALID`` with that code when more than one matches.
+- An intact wrapper whose manifest does not parse: ``extract`` raises
+  ``MarkCorruptError``; ``verify`` returns ``INVALID``.
+- A manifest that parses but fails validation: ``verify`` returns ``INVALID`` with
+  its status codes. ``extract`` does not validate.
 """
 
 from __future__ import annotations
@@ -26,15 +30,17 @@ __all__ = [
 
 
 class C2paTextError(Exception):
-    """Base class for every documented error from a public entry point.
+    """Base class for the errors this package defines.
 
-    Private CBOR, COSE and JUMBF errors are translated at their package boundary.
-    Concrete public errors also derive from the matching built-in error category.
+    Private CBOR, COSE and JUMBF errors are translated into these errors, or into
+    status codes, at the public boundary. Each concrete error also derives from a
+    built-in category such as ``ValueError``. Invalid arguments, such as an
+    ``EmbedContext`` field out of range, raise a plain ``ValueError``.
     """
 
 
 class TextNormalizationError(C2paTextError, ValueError):
-    """NFC normalization would exceed the UAX #15 Stream-Safe input bound.
+    """The text's NFKD form has more than 30 nonstarters in a row (UAX15-D3), so NFC is refused.
 
     ``position`` is a character index into the caller's string.
     """
@@ -60,16 +66,14 @@ class MarkCorruptError(C2paTextError, ValueError):
     outcomes rather than exceptions.
 
     Attributes:
-        msg: The failure, without any attacker-supplied content interpolated in.
-        pos: UTF-8 byte offset where parsing stopped.
-        document_length: Total UTF-8 byte length, or ``None`` when the failure has no
-            meaningful position.
-
-            The exception stores the length rather than the caller's full, possibly
-            hostile document. Manifest failures below the wrapper layer pass ``None``
-            because they have no useful text position.
-        code: The C2PA status code this corresponds to, so a caught exception maps
-            onto the same vocabulary as ``Verdict.failure``.
+        msg: The failure. It can quote a value from the manifest, such as a box
+            label; treat it as untrusted text.
+        pos: UTF-8 byte offset where parsing stopped; ``0`` when
+            ``document_length`` is ``None``.
+        document_length: Total UTF-8 byte length of the text, or ``None`` for a
+            failure inside the manifest, which has no useful text position. The
+            exception keeps the length, not the possibly hostile text.
+        code: The C2PA status code, the same vocabulary as ``Verdict.failure``.
     """
 
     def __init__(
@@ -82,12 +86,10 @@ class MarkCorruptError(C2paTextError, ValueError):
         self.msg = msg
         self.pos = pos
         self.document_length = document_length
-        # Overridable because not every structural rejection is a corrupt WRAPPER.
-        # A store carrying two boxes under one label is well-formed at the selector
-        # and JUMBF layers and wrong at the C2PA layer, and 15.6.1 has a precise code
-        # for it (claim.multiple); 15.6.2 gives another (claim.cbor.invalid).
-        # Reporting manifest.text.corruptedWrapper there would send an investigator
-        # looking for byte damage that is not present.
+        # Not every structural rejection is a damaged wrapper. Two claim boxes, or a
+        # claim that is not CBOR, have their own codes (15.6.1 claim.multiple, 15.6.2
+        # claim.cbor.invalid); corruptedWrapper there would point at byte damage that
+        # is not present.
         self.code = code
         super().__init__(msg)
 
@@ -95,9 +97,8 @@ class MarkCorruptError(C2paTextError, ValueError):
         """Format a byte location when the carrier boundary supplied one."""
         if self.document_length is None:
             return self.msg
-        # Truncation-aware, borrowed from tomllib rather than json: a length-prefixed
-        # wrapper that runs off the end is the common corruption for this format, and
-        # "byte 41 of 41" reads worse than "end of text".
+        # A length-prefixed wrapper that runs off the end is the common corruption
+        # here, and "end of text" says that more plainly than "byte 41".
         where = "end of text" if self.pos >= self.document_length else f"byte {self.pos}"
         return f"{self.msg} (at {where})"
 
@@ -110,16 +111,12 @@ class UnencodableTextError(C2paTextError, ValueError):
 
     Catchable as ``C2paTextError`` and as ``ValueError``.
 
-    Python's ``str`` happily holds unpaired surrogates -- they arrive from
-    ``surrogateescape`` decoding, ``os.fsdecode``, and JSON's unpaired escapes --
-    but UTF-8 cannot represent them. Every offset in this format is a UTF-8 byte
-    offset, so such a string is not a text asset this specification can describe at
-    all, and there is no verdict to give about it.
+    A Python ``str`` can hold unpaired surrogates, from ``surrogateescape`` decoding,
+    ``os.fsdecode`` or unpaired JSON escapes, but UTF-8 cannot. Every offset in this
+    format is a UTF-8 byte offset, so there is no verdict to give about such a string.
 
-    Raised UP FRONT rather than allowed to surface as a ``UnicodeEncodeError`` from
-    somewhere inside the scan. The unguarded version was attacker-triggerable against
-    any endpoint catching only ``C2paTextError``, which is what the documentation
-    tells integrators to catch.
+    Raised before the scan starts, so a caller that catches only ``C2paTextError``
+    never sees a ``UnicodeEncodeError``.
     """
 
     def __init__(self, position: int) -> None:

@@ -5,7 +5,7 @@ description = "Duale AI's implementation of C2PA text marking (C2PA 2.4 Annex A.
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.10" # Matches sdk/python and hpke-http. Raise on 3.10 EOL (~Oct 2026).
+requires-python = ">=3.10" # Raise when 3.10 reaches end of life (October 2026).
 authors = [{ name = "Duale AI" }]
 keywords = [
     "c2pa",
@@ -39,7 +39,7 @@ classifiers = [
     "Topic :: Text Processing",
     "Typing :: Typed",
 ]
-# Exactly one runtime dependency, matching hpke-http. CBOR is implemented in-house
+# Exactly one runtime dependency. CBOR is implemented in-house
 # (see src/c2patxt/_cbor.py) rather than taking cbor2, because C2PA 10.1 mandates
 # RFC 8949 4.2.1 bytewise map ordering while cbor2's canonical=True implements
 # 4.2.3 length-first ordering, and because producer wire tests need a reader mode that
@@ -108,7 +108,7 @@ addopts = [
     "--cov=c2patxt",             # Package name
     "--cov-report=term-missing", # Show missing lines in terminal
     "--cov-report=html",         # Generate HTML report
-    "--cov-fail-under=90",       # Raised from hpke-http's 80: this is a small pure codec, not a large async surface
+    "--cov-fail-under=90",       # A small pure codec, so a high bar
     "--tb=short",                # Short traceback format
     "-v",                        # Verbose output, easier LLM debugging
     # Unregistered markers are collection errors. CONTRIBUTING.md forbids registered

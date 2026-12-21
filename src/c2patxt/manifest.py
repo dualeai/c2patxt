@@ -10,10 +10,9 @@ Structure, per C2PA 2.4 clause 11.1.4.2::
         c2cl   Claim             (label "c2pa.claim.v2", one cbor content box)
         c2cs   Claim Signature   (label "c2pa.signature", one cbor content box)
 
-``ManifestStore`` is an OUTPUT-ONLY type. It is what :func:`extract` returns and what
-``Verdict`` carries; it is never accepted as an input, because :func:`embed` takes a
-signer and a disclosure and builds the manifest itself. An extracted manifest is
-attacker-controlled data, and the naming should make that hard to forget.
+``ManifestStore`` is output only: :func:`extract` returns it and ``Verdict`` carries
+it, but no function takes one, because :func:`embed` builds the manifest itself. An
+extracted manifest is attacker-controlled data.
 """
 
 from __future__ import annotations
@@ -71,15 +70,15 @@ _UUID_VERSION = 4
 DIGITAL_SOURCE_TYPE_TRAINED = "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
 
 ASSERTION_HASH_DATA = "c2pa.hash.data"
-#: C2PA 18.15.1 defines deprecated ``c2pa.actions`` v1 and current
+#: C2PA 18.15.1 defines the deprecated v1 ``c2pa.actions`` and v2
 #: ``c2pa.actions.v2``. This producer emits v2.
 ASSERTION_ACTIONS = "c2pa.actions.v2"
 
 ASSERTION_ACTIONS_V1 = "c2pa.actions"
 """The deprecated v1 actions label, accepted on read and never emitted (C2PA 5.1).
 
-Validation applies the fields v1 and v2 share. V2-only template and plural
-``softwareAgents`` fields are not inferred for a v1 body.
+Validation applies the same action rules to both versions, except that a v1 action
+names its ingredient in ``parameters.ingredient``, where v2 has ``ingredients``.
 """
 ASSERTION_AI_DISCLOSURE = "c2pa.ai-disclosure"
 ASSERTION_METADATA = "c2pa.metadata"
@@ -116,16 +115,16 @@ class Assertion:
 
     label: str
     payload: object
-    """Any CBOR-encodable value. Typed as ``object`` rather than ``CborValue``
-    because that alias's map-key union is invariant, which makes an ordinary
-    ``dict[str, ...]`` unassignable to it. ``_cbor.dumps`` validates at encode time."""
+    """Any CBOR-encodable value. Typed ``object``, not ``CborValue``: ``dict`` is
+    invariant in its key type, so a ``dict[str, ...]`` is not a ``CborValue``.
+    ``_cbor.dumps`` checks the value when it encodes it."""
 
     json_ld: bytes | None = None
     """Pre-serialized JSON-LD, when the clause requires JSON rather than CBOR.
 
-    Table 7 (18.4) lists ``c2pa.metadata`` and ``c2pa.repository-receipt`` as JSON-LD.
-    This producer emits metadata only. Section 18.17.2 requires one JSON content box
-    and an ``@context`` property.
+    Table 7 (18.4) lists ``c2pa.metadata`` and ``c2pa.repository-receipt`` as JSON-LD;
+    this producer emits only metadata. 18.17.2 requires one JSON content box and an
+    ``@context`` property.
     """
 
     def to_box(self) -> JumbfBox:
@@ -144,16 +143,15 @@ class Assertion:
 def hashed_uri(box: JumbfBox, url: str, algorithm: str = DEFAULT_HASH_ALGORITHM) -> dict[str, object]:
     """Build a ``hashed-uri-map`` linking the claim to an assertion (C2PA 8.4.2).
 
-    The hash covers the description box and the content boxes but EXCLUDES the
-    superbox header (8.4.2.3). Getting that wrong produces a claim that verifies
-    structurally while every assertion link fails.
+    The hash covers the description box and the content boxes but not the superbox
+    header (8.4.2.3). Hash the header too and every assertion link fails.
     """
     if algorithm not in HASH_ALGORITHMS:
         msg = f"unsupported hash algorithm {algorithm!r}; C2PA 13.1 permits {sorted(HASH_ALGORITHMS)}"
         raise ValueError(msg)
 
     serialized = _jumbf.serialize_superbox(box)
-    # Strip the superbox's own LBox+TBox: 8.4.2.3 hashes what is inside it.
+    # [8:] drops the superbox's own LBox and TBox.
     digest = HASH_ALGORITHMS[algorithm](serialized[8:]).digest()
     return {"url": url, "alg": algorithm, "hash": digest}
 
@@ -189,8 +187,7 @@ class Claim:
         generator: dict[str, object] = {"name": self.claim_generator_name}
         if self.claim_generator_version is not None:
             generator["version"] = self.claim_generator_version
-        # 10.2.3.2 places specVersion in claim_generator_info. Declaring 2.4 also states
-        # that this producer emits no construct deprecated in that version.
+        # 10.2.3.2 places specVersion in claim_generator_info.
         generator["specVersion"] = SPEC_VERSION
         return {
             "instanceID": self.instance_id,
@@ -219,16 +216,12 @@ class ManifestStore:
         claim: the decoded claim payload.
         assertions: label to decoded payload. UNAUTHENTICATED until the claim's
             hashed-URI links have been verified; see ``verify()``.
-        assertion_bytes: label to the RAW bytes C2PA 8.4.2.3 hashes -- the assertion's
-            serialized superbox with its own LBox+TBox stripped. Carried through from
-            the parse rather than re-serialized, because re-serializing would hash our
-            encoding of the box instead of the bytes that arrived, and an attacker who
-            can make those differ can substitute an assertion undetected.
-        claim_bytes: the claim's raw cbor content-box bytes -- exactly what the
-            signature covers. Kept verbatim because re-encoding the decoded claim
-            could produce different bytes and silently break verification.
+        assertion_bytes: label to the raw bytes C2PA 8.4.2.3 hashes: the assertion's
+            superbox as received, without its own LBox and TBox.
+        claim_bytes: the claim's cbor content-box bytes as received: what the
+            signature covers.
         signature: the raw ``COSE_Sign1`` bytes from the claim-signature box.
-        raw: the complete serialized store, needed to re-verify without re-encoding.
+        raw: the complete serialized store, as received.
     """
 
     manifest_label: str
@@ -252,22 +245,21 @@ class ManifestStore:
     def hash_data(self) -> dict[str, _cbor.CborValue] | None:
         """The ``c2pa.hash.data`` assertion, or None if the manifest carries none.
 
-        Absence is ``claim.hardBindings.missing`` at the validation layer (15.12),
-        not an error here -- this type is a parsed view, not a verdict.
+        ``verify`` reports absence as ``claim.hardBindings.missing`` (15.10.1.2); this
+        type is a parsed view, not a verdict.
         """
         payload = self.assertions.get(ASSERTION_HASH_DATA)
         if not isinstance(payload, dict):
             return None
-        # CBOR permits int and bytes keys; a C2PA assertion uses text keys, and
-        # anything else is not addressable by name.
+        # A C2PA assertion uses text keys; other CBOR key types have no field name.
         return {key: value for key, value in payload.items() if isinstance(key, str)}
 
 
 def _actions_assertion(when: datetime.datetime) -> Assertion:
     """The ``c2pa.created`` action.
 
-    ``digitalSourceType`` is ``trainedAlgorithmicMedia``: this content was produced
-    by a generative model, which is the single fact the mark exists to carry.
+    ``digitalSourceType`` is ``trainedAlgorithmicMedia``: a generative model made
+    this content.
     """
     return Assertion(
         label=ASSERTION_ACTIONS,
@@ -276,8 +268,8 @@ def _actions_assertion(when: datetime.datetime) -> Assertion:
                 {
                     "action": "c2pa.created",
                     "digitalSourceType": DIGITAL_SOURCE_TYPE_TRAINED,
-                    # The actions-v2 CDDL types `when` as tdate, encoded with CBOR tag
-                    # 0. UTC instants use the `Z` form.
+                    # 18.15.12 types `when` as tdate: CBOR tag 0 (6.9). UTC is
+                    # written with `Z`.
                     "when": _cbor.Tagged(0, _rfc3339_tdate(when)),
                 }
             ]
@@ -288,11 +280,10 @@ def _actions_assertion(when: datetime.datetime) -> Assertion:
 def _ai_disclosure_assertion(disclosure: Disclosure) -> Assertion:
     """The ``c2pa.ai-disclosure`` assertion (C2PA 18.28).
 
-    ``modelType`` is the only required field. ``contentProfile.humanOversightLevel``
-    is deliberately omitted: it describes how much a human reviewed the generation,
-    which is a property of the customer's process upstream of us. We hold no reliable
-    signal for it, and a guessed value inside a signed assertion is worse than its
-    absence. Being optional in 18.28.2, omitting it needs no deviation note.
+    ``modelType`` is the only required field (18.28.2: "All other fields are
+    optional"). ``contentProfile.humanOversightLevel`` is omitted: it says how much a
+    human reviewed the output, which this package cannot know, and a guess inside a
+    signed assertion is worse than nothing.
 
     Also omitted, because the specification marks them pending: ``modelFrontier``,
     ``trainingCleared``, ``category``, ``harmEvaluation``, ``evaluationMethod`` and
@@ -309,14 +300,13 @@ def _ai_disclosure_assertion(disclosure: Disclosure) -> Assertion:
 def _metadata_assertion(disclosure: Disclosure) -> Assertion:
     """The ``c2pa.metadata`` assertion, carrying ``dc:format`` (C2PA 18.17).
 
-    This producer records the format in metadata because ``claim-map-v2`` removed its
-    former ``dc:format`` field. C2PA 18.21.3 also says exact IANA text/application
-    types should appear in ``c2pa.asset-type.v2``; emitting that additional assertion
-    would change the signed producer wire and is not part of the current profile.
+    ``claim-map-v2`` has no ``dc:format`` field, so the format goes here. 18.21.3 says
+    an exact IANA text or application type should also appear in
+    ``c2pa.asset-type.v2``; this producer does not emit that assertion
+    (docs/c2pa-compatibility.md).
     """
-    # JSON-LD in a `json` content box, with @context, per 18.17.2. Serialized with
-    # sorted keys and no whitespace so the bytes are deterministic -- the hashed-URI
-    # link covers them, so an unstable encoding would break byte-stable re-marking.
+    # JSON-LD in a `json` content box, with @context (18.17.2). Sorted keys and no
+    # whitespace keep the hashed bytes the same from run to run.
     document = {
         "@context": {"dc": "http://purl.org/dc/elements/1.1/"},
         "dc:format": disclosure.media_type,
@@ -335,10 +325,9 @@ def _hash_data_assertion(
 ) -> Assertion:
     """The ``c2pa.hash.data`` hard binding (C2PA 18.5.2).
 
-    ``pad`` is required and must be zero-filled. The A.8 size solver leaves it empty
-    and changes the separate unprotected COSE padding described by 10.4.2 and 10.4.4.
-    This producer does not preallocate the assertion box, so it does not need the
-    optional data-hash ``pad2`` used to bridge preallocated CBOR size gaps.
+    ``pad`` is required and must be zero-filled. It stays empty: ``_fixpoint`` sizes
+    the wrapper with the COSE unprotected ``pad`` instead (10.4.2). The optional
+    ``pad2`` is not used.
 
     ``url`` is deprecated: "claim generators shall not add this field".
     """
@@ -407,9 +396,8 @@ def _serialize_prepared_manifest(
         msg = "manifest_uuid must be an RFC 4122 variant UUID version 4 (C2PA 8.1)"
         raise ValueError(msg)
 
-    # C2PA 11.1.4.2 requires a `urn:c2pa:` label. It identifies this manifest and is
-    # the resolution context for manifest-relative `self#jumbf` URIs. Python's UUID
-    # string form is lowercase; RFC 9562 permits upper-, lower- or mixed-case hex.
+    # C2PA 11.1.4.2 requires a `urn:c2pa:` label; manifest-relative `self#jumbf` URIs
+    # resolve against it. str(UUID) is lowercase, which RFC 9562 permits.
     manifest_label = f"urn:c2pa:{manifest_uuid}"
 
     assertion_store = JumbfBox(
@@ -453,12 +441,11 @@ def build_manifest_store(
     algorithm: str = DEFAULT_HASH_ALGORITHM,
     pad: bytes = b"",
 ) -> bytes:
-    """Assemble a complete manifest store from caller-supplied deterministic inputs.
+    """Assemble a complete manifest store from fixed inputs.
 
-    This remains public for compatibility with the package's pre-1.0 releases. The
-    producer uses the private prepared-manifest path so it signs and emits the same
-    claim bytes; callers of this lower-level builder remain responsible for supplying
-    the matching signature.
+    The caller supplies a ``signature`` over the matching claim bytes; nothing here
+    signs or checks it. Public for callers of earlier releases; ``embed`` uses the same
+    private builders, so both emit the same bytes for the same inputs.
     """
     prepared = _prepare_manifest(
         disclosure=disclosure,

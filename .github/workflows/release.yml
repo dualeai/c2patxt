@@ -1,10 +1,9 @@
 name: Release
 
 on:
-  # Build runs on every push to main so the release chain is exercised continuously.
-  # The publish jobs are gated on the `release` event -- NOT on a tag. A branch filter
-  # excludes tag pushes, so `git push --tags` runs nothing here; publishing means
-  # creating a GitHub Release.
+  # Build runs on every push to main, so the release chain is always exercised. The
+  # publish jobs run only on the `release` event: a branch filter excludes tag pushes,
+  # so `git push --tags` publishes nothing; creating a GitHub Release does.
   push:
     branches: [main]
   release:
@@ -43,10 +42,8 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
-          # Caching is deliberately OFF in the release path. A poisoned cache entry
-          # would be baked into a published, attested artifact, and the attestation
-          # would faithfully certify the compromised bytes. A cold resolve costs
-          # seconds; a poisoned release costs the compliance claim.
+          # Off in the release path: a poisoned cache entry would end up in a
+          # published artifact, and the attestation would certify it.
           enable-cache: false
 
       - name: Set up Python
@@ -66,9 +63,8 @@ jobs:
           sed -i "s/__version_full__ = .*/__version_full__ = \"$VERSION_FULL\"/" src/c2patxt/__init__.py
 
       - name: Build package
-        # Emits BOTH sdist and wheel. The sdist is what lets an auditor diff shipped
-        # source against the git tag with no rebuild -- most of the audit value for
-        # a fraction of the effort of chasing bit-reproducibility.
+        # Both sdist and wheel. The sdist lets an auditor diff the shipped source
+        # against the git tag without a rebuild.
         run: uv build
 
       - name: Verify build artifacts
@@ -79,11 +75,9 @@ jobs:
           uv run twine check dist/*
 
       - name: Generate SBOM (CycloneDX)
-        # --no-dev, NOT --all-extras. This SBOM is attested against dist/*, so it
-        # asserts what the published wheel contains. --all-extras describes the
-        # development environment (55 packages: twine, pytest, ruff, pyright...)
-        # and would have the signed document contradict the one-dependency claim
-        # it exists to evidence.
+        # No --extra and no --all-extras: this SBOM is attested against dist/*, so it
+        # lists the runtime closure only. The dev tools are the `dev` extra, and
+        # --all-extras would contradict the one-runtime-dependency claim.
         run: uv export --format cyclonedx1.5 --no-dev --no-emit-project --output-file sbom.cyclonedx.json
 
       - name: Install CycloneDX CLI
@@ -103,8 +97,8 @@ jobs:
           echo "- SPDX packages: $(jq '.packages | length' sbom.spdx.json)"
           # The SBOM is attested against dist/*, so it must describe the runtime
           # closure and not the dev environment. cryptography pulls cffi and
-          # pycparser, plus typing-extensions below 3.14; a count in double figures
-          # means a dev extra leaked in.
+          # pycparser, plus typing-extensions before Python 3.11; more than 8
+          # components means a dev extra leaked in.
           test "$COMPONENTS" -le 8 || { echo "SBOM has $COMPONENTS components: dev dependencies leaked"; exit 1; }
 
       - name: Attest SBOM (CycloneDX)
@@ -120,15 +114,12 @@ jobs:
           sbom-path: sbom.spdx.json
 
       - name: Attest build provenance
-        # SLSA provenance binds artifact -> commit. PEP 740 alone only proves
-        # "a Trusted Publisher uploaded this"; only this step ties the artifact to
-        # the source, which is the claim that matters for a compliance artefact.
+        # SLSA provenance ties the artifact to the commit. PEP 740 proves only that a
+        # Trusted Publisher uploaded it.
         #
-        # NOT `actions/attest` with `predicate: "{}"`. That action takes the predicate
-        # verbatim, and an empty one is rejected by the attestations API -- "Invalid
-        # Argument - build definition is nil" -- because a SLSA v1 predicate must carry
-        # a buildDefinition. This action builds the predicate from the workflow run
-        # instead, which is the only way it can name the commit at all.
+        # Not `actions/attest` with `predicate: "{}"`: the attestations API rejects an
+        # empty predicate ("build definition is nil"). This action builds the
+        # predicate, with the commit, from the workflow run.
         uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
         with:
           subject-path: dist/*
@@ -217,8 +208,8 @@ jobs:
           path: sbom/
 
       - name: Upload to GitHub release
-        # `gh` ships on the runner, so this drops a third-party action from a job
-        # holding `contents: write` -- one less dependency on the release path.
+        # `gh` ships on the runner, so no third-party action runs with
+        # `contents: write`.
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}

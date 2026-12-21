@@ -4,7 +4,7 @@ Embed, extract and verify C2PA Content Credentials in plain Unicode text.
 Implements C2PA Technical Specification 2.4 (2026-04-01), HTML build ``c7e55d5a``,
 Annex A.8 "Embedding Manifests into Unstructured Text": a ``C2PATextManifestWrapper``
 encoded as Unicode variation selectors, prefixed with U+FEFF and appended after the
-visible text. The package name is the wrapper's own magic number --
+visible text. The package is named after the wrapper's magic number,
 ``0x4332504154585400``, ASCII ``"C2PATXT\\0"`` (A.8.2.2).
 
 This is Duale AI's implementation of C2PA text marking. It is not a C2PA consortium
@@ -27,8 +27,8 @@ Usage::
         Disclosure(media_type="text/plain", model_type=ModelType.GENERIC),
     )
 
-``marked`` is ``NFC(text)`` followed by selectors designed to be visually
-non-rendering, and carries a signed Content Credential any third party can check::
+``marked`` is ``NFC(text)`` followed by U+FEFF and variation selectors designed not
+to render. It carries a signed Content Credential any third party can check::
 
     from c2patxt import Provenance, verify
 
@@ -72,8 +72,8 @@ from c2patxt.verdict import Provenance, Verdict
 
 __all__ = [
     "C2PA_CLAIM_SIGNING_EKU",
-    # The four component bounds. There is deliberately no input-length bound, so the
-    # caller still owns request-body limiting.
+    # The four resource bounds. There is no input-length bound: limiting the request
+    # body is the caller's job.
     "MAX_CBOR_DEPTH",
     "MAX_MANIFEST_LENGTH",
     "MAX_NONSTARTERS",

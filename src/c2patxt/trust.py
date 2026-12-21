@@ -1,16 +1,14 @@
-"""C2PA certificate-profile checks and the caller-owned trust seam.
+"""C2PA certificate-profile checks (14.5.1.1) and the caller's trust evaluator.
 
-The base implementation checks the carried certificate profile, claim signature, and
-carried-certificate validity. It does not provide an RFC 5280 path-building backend,
-trust anchors, revocation processing, or remote fetching. With the default
-:class:`NoTrustEvaluator`, an intact mark can therefore be ``VALID`` with
+This package checks each carried certificate against the profile. It does not build
+RFC 5280 paths, ship trust anchors, check revocation or fetch anything. With the
+default :class:`NoTrustEvaluator`, an intact mark can be ``VALID`` with
 ``signingCredential.untrusted`` but cannot become ``TRUSTED``.
 
-Callers supply anchors and a :class:`TrustEvaluator` when they need trust evaluation.
-The evaluator is invoked synchronously and owns its path policy, external state, and
-I/O. Package-owned code performs no ambient trust-store discovery or network access.
-The optional ``[trust]`` extra is retained for install-contract compatibility; this
-package does not import or adapt its backend.
+To reach ``TRUSTED``, the caller supplies anchors and a :class:`TrustEvaluator`.
+``verify`` calls it synchronously; it owns its path policy, its state and any I/O.
+The optional ``[trust]`` extra stays for install compatibility; this package does not
+import it.
 """
 
 from __future__ import annotations
@@ -52,12 +50,11 @@ __all__ = [
 #: id-kp-anyExtendedKeyUsage. C2PA 14.5.1.1: "shall not be present".
 _ANY_EXTENDED_KEY_USAGE = ExtendedKeyUsageOID.ANY_EXTENDED_KEY_USAGE
 
-#: The two purposes 14.5.1.1 makes mutually exclusive with everything else. A
-#: certificate valid for either "shall be valid for exactly one of those two purposes,
-#: and not valid for any other purpose" -- so a CLAIM-signing certificate may carry
-#: neither, and 14.5.1.2 restates it as a validator obligation: "no more than one of
-#: the three purposes listed in this section: C2PA signing, time-stamp signing, or
-#: OCSP response signing."
+#: The two purposes 14.5.1.1 makes exclusive. A certificate valid for either "shall be
+#: valid for exactly one of those two purposes, and not valid for any other purpose",
+#: so a claim-signing certificate may carry neither. 14.5.1.2 restates it for
+#: validators: "no more than one of the three purposes listed in this section: C2PA
+#: signing, time-stamp signing, or OCSP response signing."
 _EXCLUSIVE_PURPOSES = {
     ExtendedKeyUsageOID.TIME_STAMPING: "id-kp-timeStamping",
     ExtendedKeyUsageOID.OCSP_SIGNING: "id-kp-OCSPSigning",
@@ -92,8 +89,8 @@ _DER_LONG_FORM = 0x80
 #: Minimum RSA subject-key size in C2PA 14.5.1.1.
 _MIN_RSA_MODULUS_BITS = 2048
 
-# DER tags used by the one nested structure cryptography does not expose fully:
-# RSASSA-PSS-params. These remain local rather than growing into an ASN.1 layer.
+# DER tags of RSASSA-PSS-params, the one nested structure cryptography does not
+# expose. Kept local: this is not an ASN.1 parser.
 _DER_SEQUENCE = 0x30
 _DER_OBJECT_IDENTIFIER = 0x06
 _PSS_HASH_ALGORITHM = 0xA0
@@ -116,21 +113,19 @@ def _tbs_carries_unique_ids(tbs: bytes) -> bool:
     C2PA 14.5.1.1: "The issuerUniqueID and subjectUniqueID optional fields of the
     TBSCertificate sequence shall not be present, as per RFC 5280, section 4.1.2.8."
 
-    ``cryptography`` exposes no accessor for either -- they are v2 legacy syntax it
-    declines to surface -- so this is one of two narrow profile checks that read DER
-    directly. The other checks explicit RSASSA-PSS parameters below.
+    ``cryptography`` exposes neither (they are v2 syntax), so this is one of two
+    profile checks that read DER directly. The other reads explicit RSASSA-PSS
+    parameters, below.
 
     THE WALK NEVER DESCENDS. It steps across the top-level members of the
-    TBSCertificate SEQUENCE and looks at their tags, so a ``0x81`` occurring as a
-    length byte or as some tagged field inside issuer, validity or the SPKI cannot be
-    mistaken for a unique identifier. That single-level restriction is what makes 30
-    lines of hand-rolled DER acceptable where a general parser would not be.
+    TBSCertificate SEQUENCE and reads only their tags, so a ``0x81`` inside issuer,
+    validity or the SPKI cannot be mistaken for a unique identifier. Reading one level
+    keeps the hand-written DER small.
 
     Raises:
-        ProfileError: the encoding does not walk. ``cryptography``'s DER-strict parser
-            has already accepted this certificate, so a walk failure means OUR reading
-            is wrong -- and the safe direction for a check whose job is to reject is to
-            reject rather than to wave the certificate through.
+        ProfileError: the walk fails. ``cryptography`` has already parsed this
+            certificate, so a failure means our reading is wrong, and a check whose
+            job is to reject rejects.
     """
     try:
         offset, end = _der_contents(tbs, 0)
@@ -152,8 +147,8 @@ def _der_contents(encoded: bytes, offset: int) -> tuple[int, int]:
 
     Raises:
         ValueError: the length is indefinite, which DER forbids, or runs past the end.
-        IndexError: the buffer ends inside the length field. Every production entry
-            path translates it together with ``ValueError`` at its profile boundary.
+        IndexError: the buffer ends before the length octet. Callers translate it,
+            like ``ValueError``, into ``ProfileError``.
     """
     length_offset = offset + 2
     first = encoded[offset + 1]
@@ -288,16 +283,13 @@ def _check_pss_parameters(certificate: Certificate) -> None:
 
 
 class ProfileError(C2paTextError, ValueError):
-    """A certificate does not satisfy the C2PA claim-signing profile (14.5.1.1).
+    """A certificate does not satisfy the C2PA certificate profile (14.5.1.1).
 
-    It inherits from both ``C2paTextError`` and ``ValueError``, so callers may catch
-    package errors together or handle invalid caller-supplied certificate material as a
-    value error.
+    Catchable as ``C2paTextError`` and as ``ValueError``.
 
-    Distinct from "not trusted". A profile violation yields
-    ``signingCredential.invalid`` -- a hard reject where the manifest is not even
-    Valid -- whereas an unreachable trust anchor yields
-    ``signingCredential.untrusted`` and leaves the manifest Valid.
+    Distinct from "not trusted". In ``verify``, a profile violation yields
+    ``signingCredential.invalid`` and the manifest is not Valid; an unreachable trust
+    anchor yields ``signingCredential.untrusted`` and the manifest stays Valid.
     """
 
 
@@ -305,36 +297,27 @@ class ProfileError(C2paTextError, ValueError):
 class TrustEvaluator(Protocol):
     """Decides whether a certificate chain reaches a trusted anchor.
 
-    A protocol keeps corporate PKI policy replaceable. The optional ``[trust]`` extra
-    is retained for install compatibility only; it supplies no evaluator, and this
-    package endorses no backend while pyHanko#809 remains open. Evaluators used through
-    this synchronous protocol must not fetch; remote validation needs a future async
-    interface.
+    A protocol, so each deployment brings its own PKI policy. This package ships no
+    implementation that builds paths. Keep the evaluator offline: ``verify`` calls it
+    synchronously, so any I/O blocks the call.
     """
 
     def is_trusted(self, chain: list[Certificate], anchors: list[Certificate]) -> bool:
         """True if ``chain`` (leaf first) validates to one of ``anchors``.
 
-        Return ``False`` when no path reaches an anchor; do not raise for that normal
-        result. An adapter must translate its backend's documented no-path result to
-        ``False`` without swallowing unrelated faults.
-
-        An exception is caught and mapped to ``signingCredential.untrusted`` with the
-        type and message carried into the verdict's explanation -- ``verify()`` is
-        documented never to raise for absent, corrupt or invalid marks, and that promise
-        is kept whatever an evaluator does. It is still worth returning ``False``
-        yourself: "no path found" and "your evaluator crashed" are different facts, and
-        only you can tell them apart.
+        ``verify`` calls this only when the context holds at least one anchor. Return
+        ``False`` when no path reaches an anchor, and raise only for a fault.
+        ``verify`` reports an exception as ``signingCredential.untrusted`` with its type
+        and message in the explanation; it does not raise out of ``verify``.
         """
         ...
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class NoTrustEvaluator:
-    """The default: nothing is ever trusted, and that is reported honestly.
+    """The default evaluator: it trusts no chain, even when anchors are supplied.
 
-    With no anchors bundled there is nothing to chain to, so a self-signed credential
-    yields ``signingCredential.untrusted`` and may still be C2PA Valid.
+    A correct mark then verifies as ``VALID`` with ``signingCredential.untrusted``.
     """
 
     def is_trusted(self, chain: list[Certificate], anchors: list[Certificate]) -> bool:
@@ -354,15 +337,13 @@ def _is_self_signed(certificate: Certificate) -> bool:
 
 
 def _check_x509_structure(certificate: Certificate) -> None:
-    """Apply 14.5.1.1 requirements shared by leaf and CA certificates.
+    """Apply the 14.5.1.1 rules shared by leaf and CA certificates.
 
-    Most govern "all certificates except those in the private credential store"; the
-    signatureAlgorithm allowlist is from the earlier group, "All certificates shall
-    fulfill the following requirements", with no such exemption. Both are about the
-    certificate as an X.509 object -- how it was signed, which
-    syntax version it uses, whether it carries legacy v2 fields, and whether it names
-    the key that issued it -- rather than about claim signing specifically. Separated
-    from the role checks so each function reads as one clause rather than two.
+    The signature algorithm, PSS parameter, EC curve and RSA size rules apply to "All
+    certificates". Version, unique IDs and AKI apply to "All certificates except those
+    in the private credential store"; this package has no such store, so they apply to
+    every carried certificate too. Role rules are in ``_check_leaf_extensions`` and
+    ``_check_ca_extensions``.
 
     Raises:
         ProfileError: mapping to ``signingCredential.invalid``.
@@ -422,25 +403,18 @@ def _check_x509_structure(certificate: Certificate) -> None:
 
 
 def check_claim_signing_profile(certificate: Certificate) -> None:
-    """Apply the C2PA 14.5.1.1 profile checks that govern claim-signing certificates.
+    """Check one claim-signing (leaf) certificate against C2PA 14.5.1.1.
 
-    This function applies the claim-signing role of the profile, including its
-    purpose-separation rules. It does not parse or validate ``sigTst``, ``sigTst2``, or
-    ``rVals``.
-
-    The Subject Key Identifier requirement is a SHOULD for end-entity certificates,
-    and a SHOULD is not a rejection condition. Subject-key restrictions still run in
-    the shared check; claim-algorithm/key compatibility is checked later in ``_cose``.
+    Applies the shared rules and the leaf rules, including purpose separation. A
+    missing Subject Key Identifier is accepted: 14.5.1.1 says a leaf "should" carry
+    one. Whether the key suits the claim's signature algorithm is checked later, with
+    the signature. Time-stamps and revocation data are not read.
 
     Raises:
-        ProfileError: mapping to ``signingCredential.invalid``.
-
-    A profile failure maps to ``signingCredential.invalid``. Trust-anchor reachability
-    is a separate decision and maps to trusted or untrusted.
+        ProfileError: the certificate breaks the profile or does not parse. ``verify``
+            reports it as ``signingCredential.invalid``; trust is a separate decision.
     """
-    # ``cryptography`` parses extensions lazily. Translate its documented and observed
-    # parse failures at this exported profile boundary, while preserving ProfileError
-    # raised by the profile checks themselves.
+    # ``cryptography`` parses extensions lazily, so a malformed one raises here.
     try:
         _check_x509_structure(certificate)
         _check_leaf_extensions(certificate)
@@ -516,9 +490,9 @@ def _check_leaf_extensions(certificate: Certificate) -> None:
         msg = "a claim-signing certificate must carry a non-empty EKU extension (14.5.1.1)"
         raise ProfileError(msg) from exc
 
-    # RFC 5280 declares ExtKeyUsageSyntax as a non-empty sequence. cryptography may
-    # defer rejecting an encoded empty sequence until this access; the public profile
-    # boundary translates that lazy parse failure to ProfileError.
+    # An empty EKU never gets here: RFC 5280 declares ExtKeyUsageSyntax SIZE (1..MAX),
+    # and cryptography refuses an empty one on the first ``extensions`` access, which
+    # check_claim_signing_profile reports as ProfileError.
     oids = list(ekus)
     if _ANY_EXTENDED_KEY_USAGE in oids:
         msg = "anyExtendedKeyUsage (2.5.29.37.0) shall not be present (14.5.1.1)"
@@ -531,17 +505,9 @@ def _check_leaf_extensions(certificate: Certificate) -> None:
             )
             raise ProfileError(msg)
 
-    # 14.5.1.1's EKU rules are: present and non-empty on a non-CA
-    # certificate, no anyExtendedKeyUsage, the timeStamping/OCSPSigning exclusivity
-    # rule, and "the presence of any EKUs not mentioned in this profile ... shall not
-    # cause the certificate to be rejected". It names no OID at all.
-    #
-    # 14.4.1 and 14.5.1.2 associate accepted EKUs with trust-anchor configuration.
-    # That deployment policy belongs to the TrustEvaluator seam, not this profile
-    # rejection check.
-
-    # Unknown EKUs shall NOT cause rejection (14.5.1.1). Deliberately not checked --
-    # over-strictness here is as much a conformance bug as under-strictness.
+    # No required EKU OID: 14.5.1.1 names none, and "the presence of any EKUs not
+    # mentioned in this profile ... shall not cause the certificate to be rejected".
+    # Which EKUs a deployment accepts (14.4.1, 14.5.1.2) is the TrustEvaluator's call.
 
 
 def _check_ca_extensions(certificate: Certificate) -> None:
@@ -623,12 +589,12 @@ def load_anchors(pem: bytes | None = None) -> list[Certificate]:
 
     ``pem`` is the sole input. The function reads no environment variable, bundled
     store, directory or network resource. ``None`` and an empty bundle both mean no
-    anchors; a valid self-signed mark can therefore remain C2PA Valid without becoming
-    Trusted.
+    anchors.
+
+    Raises:
+        ValueError: a non-empty ``pem`` is not a parseable PEM bundle.
     """
     if pem is None:
         return []
-    # An empty bundle is a legitimate way to say "no anchors". Raising
-    # MalformedFraming at a caller who explicitly asked for nothing would be
-    # unhelpful and would make the override impossible to disable.
+    # cryptography raises for an empty bundle; here it means "no anchors".
     return load_pem_x509_certificates(pem) if pem.strip() else []

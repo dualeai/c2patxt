@@ -11,27 +11,22 @@ CORPUS: PAN'26 Text Watermarking, zenodo.org/records/18620130,
 DOI 10.5281/zenodo.18620130, CC-BY-4.0, 300 records, md5 of train.jsonl
 777a1f5376eb6e0d5b54db2acff8c3ff.
 
-WHAT THIS MEASURES, AND WHAT IT DOES NOT
-----------------------------------------
-Survival rate per attack: the fraction of marked documents that still verify VALID
-after the attack. Nothing here is a pass/fail gate except the two rows noted below,
-because Article 50(2)'s feasibility clause is what makes a 0.500 publishable rather
-than a defect -- a hard binding is not a watermark and is not expected to survive
-paraphrase.
+WHAT THIS MEASURES
+------------------
+For each attack, two fractions of the marked documents: those that still verify (at
+least VALID), and those where the mark is still found. Only the two rows in
+``_GATES`` are pass/fail; the rest are measurements. A hard binding is not a
+watermark and is not expected to survive an edit of the text.
 
-BALANCED ACCURACY IS DELIBERATELY NOT THE HEADLINE. For an A.8 hard binding the
-true-negative rate is near-trivially 1.0: an 8-byte magic number encoded in variation
-selectors essentially cannot occur by accident, so a balanced-accuracy figure is
-dominated by the true-positive rate and tells a reader nothing the survival table does
-not. The analytic false-positive probability is reported instead, which is the honest
-form of the same claim.
+No balanced accuracy: for an A.8 hard binding the true-negative rate is near 1.0, so
+it would only repeat the true-positive rate. The script prints the modelled
+false-positive probability instead.
 
-The battery uses deterministic byte rewrites derived from the attacks disclosed by
-writerslogic/c2pa-text-binding. Duplicate transforms are omitted; these labels describe
-what this script does rather than claiming a model or translation service ran.
+The attacks are fixed rewrites derived from those published by
+writerslogic/c2pa-text-binding, without duplicates. Each label says what the script
+does; no model or translation service runs.
 
-SINGLE CORPUS. The harness author's own stated limitation is that single-dataset
-robustness does not transfer. We used one corpus and say so.
+ONE CORPUS. Results from one dataset do not transfer to others.
 """
 
 from __future__ import annotations
@@ -51,10 +46,9 @@ from c2patxt.constants import MARKER, VS_HIGH_BASE, VS_LOW_BASE
 from c2patxt.signing import Signer
 from tests.conftest import DISCLOSURE, build_certificate
 
-#: Every code point A.8 can place in a document, plus the zero-width characters an
-#: attacker or a sanitiser is most likely to strip alongside them. Built from escapes
-#: rather than literals: a source file containing invisible characters is one nobody
-#: can review, which is the same argument the vector file makes for staying ASCII.
+#: Every code point A.8 can place in a document, plus U+200B-U+200F, which a
+#: sanitiser is likely to strip with them. Built from escapes: invisible characters in
+#: source cannot be reviewed.
 _INVISIBLE = (
     f"{MARKER}\u200b-\u200f{chr(VS_LOW_BASE)}-{chr(VS_LOW_BASE + 15)}{chr(VS_HIGH_BASE)}-{chr(VS_HIGH_BASE + 239)}"
 )
@@ -68,22 +62,17 @@ def identity(text: str) -> str:
 
 
 def strip_invisibles(text: str) -> str:
-    """Remove every zero-width character. The attack the carrier cannot survive."""
+    """Remove U+FEFF, U+200B-U+200F and every A.8 selector. The carrier cannot survive it."""
     return _SELECTORS.sub("", text)
 
 
 def nfkd_casefold_whitespace(text: str) -> str:
-    """Aggressive normalization of the VISIBLE text, mark left in place.
+    """NFKD, casefold and whitespace collapse of the VISIBLE text; the mark is untouched.
 
-    THE GATE IS ON THE `located` COLUMN, NOT `verified`, and the distinction is the
-    whole point. Casefolding and collapsing whitespace REWRITE the visible bytes, so
-    a hard binding is supposed to fail -- that is the binding doing its job. What must
-    never happen is the MARK DISAPPEARING: variation selectors and U+FEFF have
-    combining class 0 and no decomposition mapping, canonical or compatibility, so no
-    normalization form may touch them.
-
-    Gating `verified` here would assert that a hash binding tolerates a rewrite of the
-    hashed bytes, which would mean the binding was broken, not working.
+    The gate is on `located`, not `verified`. The rewrite changes the hashed bytes, so
+    the binding is expected to fail; the mark must still be found. This row does not normalize
+    the mark itself: tests/test_regressions.py::test_no_normalization_form_removes_the_mark
+    checks that.
     """
     visible, _, mark = text.partition(MARKER)
     folded = " ".join(unicodedata.normalize("NFKD", visible).casefold().split())
@@ -127,22 +116,14 @@ def synthetic_word_substitution(text: str) -> str:
 
 
 def whitespace_collapse(text: str) -> str:
-    """CARRIER SURVIVAL IS NOT PROVENANCE SURVIVAL.
+    """Collapse whitespace in the visible text; the mark is untouched.
 
-    A pandoc md -> html -> md pass, or an email MIME round trip, leaves every
-    variation selector intact and REFLOWS the visible text. The mark is still found;
-    the hard binding fails on the NFC data hash. That distinction is invisible in a
-    table headed "survival" unless it is called out.
-
-    NAMED FOR WHAT IT DOES, NOT FOR WHAT IT MODELS. ``str.split()`` splits on U+00A0 as
-    well as on ASCII whitespace, so on a corpus whose documents are already single lines
-    this measures NBSP folding and no reflow at all -- see docs/robustness.md, which
-    works the numbers through. The row was labelled "markdown round-trip (reflow)" and
-    that label was wrong for the corpus it was run against.
+    CARRIER SURVIVAL IS NOT PROVENANCE SURVIVAL: the mark is still found, and the
+    binding fails wherever the visible text changed. ``str.split()`` also splits on
+    U+00A0, and every corpus document is one line, so on this corpus the row measures
+    NBSP folding, not reflow (docs/robustness.md).
     """
     visible, _, mark = text.partition(MARKER)
-    # Collapses ASCII whitespace AND U+00A0, which is why the row is named for the
-    # latter: see the docstring above.
     collapsed = " ".join(visible.split())
     return collapsed + MARKER + mark if mark else collapsed
 
@@ -159,11 +140,9 @@ ATTACKS: dict[str, Callable[[str], str]] = {
     "whitespace collapse (NBSP folding)": whitespace_collapse,
 }
 
-#: Rows that GATE, and WHICH COLUMN each gates on. Everything else is a measurement.
-#: identity gates `verified`: our own output must verify, or nothing else means
-#: anything. The normalization row gates `located`: the carrier must survive every
-#: Unicode normalization form, while the binding is EXPECTED to fail because the
-#: visible bytes were rewritten.
+#: Rows that gate, and the column each gates on. identity gates `verified`: our own
+#: output must verify. The NFKD row gates `located`: rewriting the visible text must
+#: not hide the mark, while the binding is expected to fail.
 _GATES = {"identity": "verified", "NFKD + casefold + whitespace collapse": "located"}
 
 
@@ -213,8 +192,8 @@ def main(path: pathlib.Path) -> int:
         verified = located = 0
         for text in marked:
             attacked = attack(text)
-            # verify() promises not to raise on hostile text. A raised exception is a
-            # harness failure, not a zero in a non-gating row, so let it stop the run.
+            # verify() does not raise on hostile text, so an exception here is a bug:
+            # let it stop the run rather than count as a zero.
             verdict = verify(attacked)
             if verdict.state is not Provenance.UNMARKED:
                 located += 1
@@ -226,9 +205,6 @@ def main(path: pathlib.Path) -> int:
         if gate is not None and rates[gate] < 1.0:
             failures.append(f"{name}: {gate}={rates[gate]:.3f}, expected 1.000 -- the codec is broken")
 
-    # The analytic false-positive probability, which is what the negative class is
-    # really telling you. A false positive needs U+FEFF followed by eight variation
-    # selectors decoding to exactly the magic number.
     print(
         "\nanalytic false-positive probability: a false positive requires U+FEFF followed by\n"
         "eight variation selectors decoding to 0x4332504154585400. Treating each selector as\n"

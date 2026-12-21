@@ -34,18 +34,18 @@ test-static:
 	uv run pyright .
 	uv run -m vulture
 
-# Every test except the benchmarks. Selection is by DIRECTORY, not by marker -- see
-# CONTRIBUTING.md for why.
+# Every test except the benchmarks. Selection is by directory, not by marker
+# (CONTRIBUTING.md).
 test-func:
 	uv run pytest tests/ -v -n auto --ignore=tests/benchmarks
 
-# CodSpeed owns CPU and memory measurements. Run serially without coverage or the
-# functional-suite addopts; codspeed.yml also clears PYTEST_ADDOPTS.
+# Serial, and -o "addopts=" drops the suite's coverage, xdist and --timeout options:
+# coverage's trace hook would sit inside the measured code. codspeed.yml also clears
+# PYTEST_ADDOPTS.
 test-bench:
 	uv run pytest tests/benchmarks/ --codspeed -v --no-cov -p no:xdist -o "addopts=" --disable-socket
 
-# Fix what can be fixed, then run the full static gate: all four steps, because a
-# contributor is told this target IS the gate.
+# Fix what ruff can fix, then run the same four tools as test-static.
 lint:
 	uv run ruff format .
 	uv run ruff check --fix .
@@ -53,19 +53,18 @@ lint:
 	uv run -m vulture
 
 # --- Test vectors -------------------------------------------------------------
-# Vectors are COMMITTED, not fetched at test time; the suite runs offline.
-# These targets refresh them from upstream. Pattern follows hpke-http.
+# Vectors are committed, not fetched at test time; the suite runs offline. These
+# targets refresh them from upstream.
 
 download-vectors:
 	$(MAKE) download-vectors-cose
 	$(MAKE) download-vectors-cbor
 
 # COSE_Sign1 examples from the COSE working group. Unlicense (public domain).
-# eddsa-* cover Ed25519 and the forbidden Ed448 case. sign1-tests/ covers ES256
-# Sig_structure encodings; package-owned tests provide the C2PA x5chain and detached
-# payload needed for full signature validation.
-# sign1-tests/ adds three passing and six FAILING cases, flattened to sign-pass-* and
-# sign-fail-* on disk. See tests/vectors/cose/PROVENANCE.md.
+# eddsa-* cover Ed25519 and the forbidden Ed448. sign1-tests/ gives three passing and
+# six FAILING ES256 cases, saved flat as sign-pass-* and sign-fail-*. With attached
+# payloads and no C2PA x5chain, they serve as Sig_structure oracles only. See
+# tests/vectors/cose/PROVENANCE.md.
 download-vectors-cose:
 	@echo "Downloading COSE_Sign1 vectors (cose-wg/Examples, Unlicense)..."
 	@mkdir -p $(vectors_dir)/cose
@@ -78,8 +77,8 @@ download-vectors-cose:
 	done
 	@echo "  $$(ls $(vectors_dir)/cose/*.json | wc -l | tr -d ' ') COSE vector file(s)"
 
-# RFC 8949 Appendix A, from the CBOR working group. BSD-2-Clause.
-# NOT cbor/test-vectors: unmaintained since 2019 and shipping no licence at all.
+# RFC 8949 Appendix A, plus the bad and streaming sets, from the CBOR working group.
+# BSD-2-Clause. Not cbor/test-vectors: unmaintained since 2019, and it has no licence.
 download-vectors-cbor:
 	@echo "Downloading CBOR vectors (cbor-wg/cbor-test-vectors, BSD-2-Clause)..."
 	@mkdir -p $(vectors_dir)/cbor
