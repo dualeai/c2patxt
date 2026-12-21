@@ -6,12 +6,7 @@ import json
 
 import pytest
 
-from c2patxt.status import (
-    _KIND,  # pyright: ignore[reportPrivateUsage] -- the bucket table IS the property under test
-    Status,
-    StatusCode,
-    StatusKind,
-)
+from c2patxt.status import Status, StatusCode, StatusKind
 
 _SPEC_STATUS = [
     (StatusCode.TEXT_CORRUPTED_WRAPPER, "manifest.text.corruptedWrapper", StatusKind.FAILURE),
@@ -68,6 +63,8 @@ _SPEC_STATUS = [
     (StatusCode.CLAIM_SIGNATURE_INSIDE_VALIDITY, "claimSignature.insideValidity", StatusKind.SUCCESS),
     (StatusCode.CLAIM_SIGNATURE_OUTSIDE_VALIDITY, "claimSignature.outsideValidity", StatusKind.FAILURE),
     (StatusCode.SIGNING_CREDENTIAL_TRUSTED, "signingCredential.trusted", StatusKind.SUCCESS),
+    # A failure code that does not make a manifest invalid (14.3.5). The verdict side is
+    # tests/test_verify.py::test_valid_carries_untrusted_and_that_is_not_an_error.
     (StatusCode.SIGNING_CREDENTIAL_UNTRUSTED, "signingCredential.untrusted", StatusKind.FAILURE),
     (StatusCode.SIGNING_CREDENTIAL_INVALID, "signingCredential.invalid", StatusKind.FAILURE),
     (StatusCode.CLAIM_CBOR_INVALID, "claim.cbor.invalid", StatusKind.FAILURE),
@@ -90,7 +87,7 @@ def test_codes_are_the_specification_strings_and_buckets(
 ) -> None:
     """Pin the complete validation-status vocabulary and its 15.2.2 bucket."""
     assert member.value == wire
-    assert _KIND[member] is kind
+    assert Status(member).kind is kind
 
 
 def test_the_literal_status_table_covers_every_member_once() -> None:
@@ -99,7 +96,7 @@ def test_the_literal_status_table_covers_every_member_once() -> None:
 
 @pytest.mark.parametrize("member", list(StatusCode))
 def test_every_rendering_produces_the_bare_wire_string(member: StatusCode) -> None:
-    """THE version-portability test.
+    """The rendering must not depend on the Python version.
 
     A plain (str, Enum) renders as 'StatusCode.NAME' in an f-string on 3.11+ but as
     the value on 3.10. These codes are wire strings an integrator interpolates into
@@ -124,18 +121,6 @@ def test_status_kinds_render_as_wire_strings_too() -> None:
     for kind in StatusKind:
         assert str(kind) == kind.value
         assert f"{kind}" == kind.value
-
-
-def test_the_untrusted_code_is_a_failure_but_does_not_invalidate() -> None:
-    """The distinction the whole result model rests on.
-
-    signingCredential.untrusted sits in the FAILURE bucket, yet 14.3.5's definition
-    of a Valid manifest deliberately omits signingCredential.trusted from its
-    conditions -- 14.3.6 adds it for Trusted. So a self-signed credential yields a
-    failure code while the manifest remains Valid.
-    """
-    assert Status(StatusCode.SIGNING_CREDENTIAL_UNTRUSTED).kind is StatusKind.FAILURE
-    assert Status(StatusCode.SIGNING_CREDENTIAL_TRUSTED).kind is StatusKind.SUCCESS
 
 
 def test_status_carries_a_jumbf_uri_and_stays_frozen() -> None:

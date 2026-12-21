@@ -1,4 +1,5 @@
 # pyright: reportPrivateUsage=false
+# tools/robustness.py keeps its corpus pins and gates private; this file pins them.
 """The offline robustness runner's corpus and crash contracts."""
 
 from __future__ import annotations

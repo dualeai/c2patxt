@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import base64
+import re
 
 import c2patxt
 from tests.conftest import mark
 
 
-def test_the_documented_usage_actually_imports() -> None:
-    """Every name used by the module docstring's public example is importable."""
-    from c2patxt import Provenance, Verdict, locate
-
-    assert Provenance.UNMARKED.value == "unmarked"
-    assert locate("no mark here") is None
-    assert Verdict(state=Provenance.UNMARKED).state is Provenance.UNMARKED
+def test_every_name_the_package_docstring_imports_exists() -> None:
+    """The usage example in ``c2patxt.__doc__`` imports only names the package exports."""
+    assert c2patxt.__doc__ is not None
+    imports = re.findall(r"^\s*from c2patxt import (.+)$", c2patxt.__doc__, re.M)
+    names = {name.strip() for line in imports for name in line.split(",")}
+    assert names, "no import line found; the pattern has drifted from the docstring"
+    assert sorted(names - set(c2patxt.__all__)) == []
 
 
 def test_every_exported_name_resolves() -> None:
@@ -84,29 +85,23 @@ for module in ("pyhanko_certvalidator", "requests", "oscrypto", "uritools", "aio
 print("ok")
 """
     encoded = base64.b64encode(mark("Hello world.", signer).encode("utf-8"))
-    result = subprocess.run(  # noqa: S603
+    result = subprocess.run(  # noqa: S603 -- fixed argv: this interpreter and the literal script above
         [sys.executable, "-c", code], input=encoded, capture_output=True, check=True
     )
     assert result.stdout.strip() == b"ok"
 
 
 def test_every_exported_error_type_joins_the_public_error_hierarchy() -> None:
-    """A caller can catch every named public package error as ``C2paTextError``.
-
-    This asserts the exported type hierarchy, not the stronger and unprovable claim
-    that introspecting exception classes can detect every runtime escape. Hostile
-    public calls are tested in the suites that own those entry points.
-    """
+    """A caller can catch every exported error type as ``C2paTextError``."""
     exported = {name: getattr(c2patxt, name) for name in c2patxt.__all__}
     public_errors = {
         name: obj for name, obj in exported.items() if isinstance(obj, type) and issubclass(obj, BaseException)
     }
-    assert public_errors, "no exceptions are exported; the check is vacuous"
 
     outside = sorted(n for n, obj in public_errors.items() if not issubclass(obj, c2patxt.C2paTextError))
     assert outside == [], f"exported but outside C2paTextError: {outside}"
 
-    assert {name for name in public_errors} == {
+    assert set(public_errors) == {
         "AlreadyMarkedError",
         "C2paTextError",
         "MarkCorruptError",

@@ -1,4 +1,6 @@
 # pyright: reportPrivateUsage=false
+# The search bounds live in private _fixpoint names. Through embed() they act only when
+# the search fails, and no known input makes it fail.
 """Tests for the exclusion-range fixpoint.
 
 The property that matters is an identity, not an approximation: the wrapper's
@@ -48,11 +50,7 @@ def test_the_declared_length_equals_the_actual_length(text: str) -> None:
 
 
 def test_an_unreachable_target_raises_rather_than_spinning() -> None:
-    """A builder that never matches must fail loudly, not hang.
-
-    verify() and embed() both live in services that handle untrusted input; a loop
-    with no bound is a denial of service waiting for the wrong document.
-    """
+    """A builder that never matches raises; the search is bounded."""
 
     def prepare(exclusion_length: int) -> Callable[[int], str]:
         def never_matches(pad: int) -> str:

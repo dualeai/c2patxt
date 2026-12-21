@@ -9,17 +9,12 @@ from tests.conftest import build_certificate
 
 
 def test_public_codec_work_emits_no_log_records(caplog: pytest.LogCaptureFixture) -> None:
-    """Public embed and verification paths stay silent under real codec work.
+    """Embed and verify emit no log records, as the package docstring states.
 
-    The detection surface is required to expose "a verdict and the manifest
-    fields only, with no similarity score or partial-match detail". A library that
-    logged intermediate hash comparisons, candidate wrapper offsets, or certificate
-    subjects would undercut that guarantee from underneath, inside a process the
-    detection service does not control.
-
-    Exercised across embed, valid and invalid verification, and absence rather than a
-    version-string read. Captured at the root logger, so a record emitted under any
-    name is caught, not only one under ``c2patxt``.
+    A logged hash comparison, wrapper offset or certificate subject would leak detail
+    into a process the caller does not control. Covers embed, and verification of
+    valid, invalid and unmarked text. Captured at the root logger, so a record under
+    any logger name fails the test.
     """
     import c2patxt
 

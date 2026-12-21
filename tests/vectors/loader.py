@@ -28,7 +28,7 @@ _COLUMNS = 7
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class Vector:
-    """One record. Byte fields are decoded from hex; empty fields become b"" / None."""
+    """One record. Byte fields are decoded from hex; an empty field becomes b""."""
 
     id: str
     op: str

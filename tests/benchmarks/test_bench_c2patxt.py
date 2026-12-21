@@ -1,8 +1,8 @@
 """CodSpeed benchmarks for public paths and bounded hostile inputs.
 
-Run with ``make test-bench``. Each fixed input has a public semantic precondition
-outside the measured region. CodSpeed alone owns comparative CPU and memory signals;
-this file sets no timing, allocation or private-call-count threshold.
+Run with ``make test-bench``. Each benchmark checks the outcome of its fixed input
+outside the measured region. CodSpeed owns the CPU and memory signals; this file sets
+no timing or allocation threshold.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from c2patxt.constants import MAGIC, MARKER
 from c2patxt.signing import Signer
 from c2patxt.status import StatusCode
 from c2patxt.verdict import Provenance
+from tests._a8 import selectors
 from tests.conftest import DISCLOSURE, build_certificate, mark
 
 #: One paragraph repeated. ASCII, so `.encode()` is a memcpy and the benchmark measures
@@ -147,14 +148,15 @@ def test_bench_extract_wide_assertion(
 
 
 def test_bench_decode_selector_run(benchmark: BenchmarkFixture) -> None:
-    """Decoding a variation-selector run back to manifest bytes.
+    """Decode a variation-selector run back to manifest bytes.
 
-    Use a 100 KB payload to exercise a large embedded assertion while staying below the
-    2 MiB implementation cap. Drive the public locator rather than its private decoder.
+    A 99,840-byte payload stands for a large embedded assertion, below the 2 MiB cap.
+    Measured through ``find_wrappers``, the scan ``locate`` uses, rather than the run
+    decoder alone.
     """
     payload_size = 99_840
     payload = bytes(range(256)) * (payload_size // 256)
-    assert len(payload) == payload_size, "the id must name the real size"
+    assert len(payload) == payload_size
     text = "Document. " + build_wrapper(payload)
     matches = find_wrappers(text)
     assert len(matches) == 1
@@ -163,22 +165,17 @@ def test_bench_decode_selector_run(benchmark: BenchmarkFixture) -> None:
 
 
 def test_bench_encode_selector_run(benchmark: BenchmarkFixture) -> None:
-    """Encode one pinned-size manifest into its variation-selector run.
+    """Encode a 1,795-byte payload, the size of a small manifest, into selectors.
 
-    ``decode_selector_run`` above covers the decode direction only. These are two
-    separate functions with two separate hot paths, and a benchmark on one says nothing
-    about the other -- ``bytes_to_selectors`` is a ``str.translate`` over a latin-1
-    decode, ``_decode_run`` a regex match plus a different translate.
-
-    The fixed payload is representative of a small, roughly 1.8 KiB manifest. Encoding
-    and decoding remain separate measured paths.
+    Encoding is a different code path from decoding: ``bytes_to_selectors`` is a
+    ``str.translate`` over a latin-1 decode, ``_decode_run`` a regex match and another
+    translate. So each direction has its own benchmark.
     """
     payload_size = 1_795
     payload = (bytes(range(256)) * (payload_size // 256 + 1))[:payload_size]
-    assert len(payload) == payload_size, "the docstring must name the real size"
+    assert len(payload) == payload_size
     encoded = bytes_to_selectors(payload)
-    expected = "".join(chr(0xFE00 + byte) if byte < 16 else chr(0xE0100 + byte - 16) for byte in payload)
-    assert encoded == expected
+    assert encoded == selectors(payload)
     benchmark(bytes_to_selectors, payload)
 
 
@@ -228,9 +225,6 @@ def test_bench_verify_stream_safe_normalization(benchmark: BenchmarkFixture, ben
 # SECURITY.md names CPU and memory exhaustion from adversarial input. These cases carry
 # the repeated structures whose cost benign inputs do not exercise, at sizes an
 # attacker can send cheaply.
-#
-# Performance and allocation ownership stays here. Functional tests assert verdicts;
-# they do not monkeypatch private helpers to count calls or encoded bytes.
 # ---------------------------------------------------------------------------
 
 
@@ -514,10 +508,9 @@ def _amplification_text(signer: Signer, *, repeats: int, filler: int) -> str:
     """Marked text whose claim links one large assertion ``repeats`` times.
 
     Built from a genuine mark and then re-linked, so everything except the link count is
-    a manifest this package produced. The signature will not verify -- it covers the
-    original claim -- and that is immaterial: the amplification happens in
-    ``_check_assertions``, which runs BEFORE ``_check_signature`` precisely because an
-    unauthenticated attacker must not be able to command unbounded work.
+    a manifest this package produced. The signature does not verify, since it covers
+    the original claim. That does not matter: ``verify`` runs ``_check_assertions``,
+    where the links are walked, before ``_check_signature``.
     """
     from c2patxt import _cbor
     from c2patxt._jumbf import UUID_JSON, DescriptionBox, JumbfBox, serialize_superbox
