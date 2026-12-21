@@ -33,9 +33,9 @@ Filters go inside the single-quoted query, separated by spaces (implicit AND):
 Queries worth reusing here:
 
 ```console
-$ seek 'sym:verify -file:test'                       # the four public entry points
+$ seek 'sym:verify -file:test'                       # verify() and related definitions
 $ seek 'sym:Verdict file:src'                        # the type, not its 30 test uses
-$ seek 'content:signingCredential\.[a-z]+ -file:test'  # every status code we emit
+$ seek 'content:signingCredential\.[a-z]+ -file:test'  # every signingCredential status
 $ seek 'lang:yaml uses: actions/checkout'            # audit the SHA pins
 $ seek 'x5chain' src/c2patxt/_cose.py                # one file only
 ```
@@ -96,10 +96,9 @@ $ gh api repos/actions/checkout/commits/v4.2.2 --jq '.sha'
 ```
 
 **Use `commits/<tag>`, not `git/ref/tags/<tag>`.** The latter is correct only for
-*lightweight* tags. `actions/checkout`
-uses those, which is why the worked example above is right either way. `CodSpeedHQ/action`
-uses **annotated** tags, where the ref points at a tag OBJECT and `.object.sha` returns
-that object rather than the commit:
+*lightweight* tags. `actions/checkout` uses those, which is why the worked example above
+is right either way. `CodSpeedHQ/action` uses **annotated** tags, where the ref points
+at a tag OBJECT and `.object.sha` returns that object rather than the commit:
 
 ```console
 $ gh api repos/CodSpeedHQ/action/git/ref/tags/v5.0.2 --jq '.object.type, .object.sha'
