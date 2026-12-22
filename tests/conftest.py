@@ -1,7 +1,7 @@
 """Shared fixtures.
 
-Certificates are generated here rather than committed, so the suite carries no key
-material and nothing expires. Generation is cheap for Ed25519.
+Certificates are built at run time, not committed. A fixed key seed, serial and
+validity window make them byte-stable across runs.
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import uuid
+from collections.abc import Sequence
 
 import pytest
 from cryptography import x509
@@ -17,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.types import CertificateIssuerPrivateKeyTypes
 from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.serialization import Encoding
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import ExtensionOID, NameOID
 
 from c2patxt import EmbedContext, embed
 from c2patxt.signing import C2PA_CLAIM_SIGNING_EKU, Disclosure, ModelType, Signer
@@ -25,6 +26,23 @@ from c2patxt.signing import C2PA_CLAIM_SIGNING_EKU, Disclosure, ModelType, Signe
 # Fixed so certificates are byte-stable across runs; nothing here is time-sensitive.
 _NOT_BEFORE = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
 _NOT_AFTER = datetime.datetime(2046, 1, 1, tzinfo=datetime.timezone.utc)
+
+#: DER of an empty SEQUENCE: tag 0x30, length 0.
+EMPTY_SEQUENCE_DER = b"\x30\x00"
+
+
+def eku_extension(oids: Sequence[x509.ObjectIdentifier]) -> x509.ExtendedKeyUsage | x509.UnrecognizedExtension:
+    """The EKU extension for ``oids``, including the empty one RFC 5280 forbids.
+
+    RFC 5280 4.2.1.12 declares ``ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX)``, so an
+    empty EKU is a nonconforming certificate the validator must survive. cryptography
+    51 refuses ``ExtendedKeyUsage([])`` at construction, so the empty case writes the
+    extension value directly. On cryptography 48 both routes emit the same certificate
+    bytes.
+    """
+    if oids:
+        return x509.ExtendedKeyUsage(oids)
+    return x509.UnrecognizedExtension(ExtensionOID.EXTENDED_KEY_USAGE, EMPTY_SEQUENCE_DER)
 
 
 class RecordingTrustEvaluator:
@@ -68,6 +86,7 @@ def build_certificate(
     issuer_name: str | None = None,
     authority_key_identifier: bool = False,
     organization_name: str | None = None,
+    extra_extensions: tuple[x509.ExtensionType, ...] = (),
 ) -> x509.Certificate:
     """Build a self-signed Ed25519 certificate.
 
@@ -90,8 +109,8 @@ def build_certificate(
     ``basic_constraints=False``
         omit Basic Constraints, which 14.5.1.1 permits: absent is one of the two ways
         of not being a CA, and the EKU requirement is written to cover exactly that.
-    ``extended_key_usage=()``
-        emit an EKU extension with no OIDs in it.
+    ``extended_key_usage``
+        replace the EKU list outright; ``()`` emits an EKU extension with no OIDs.
     ``digital_signature=False``
         keep Key Usage but assert ``contentCommitment`` in place of
         ``digitalSignature``, so the extension is present and still unauthorized.
@@ -100,7 +119,7 @@ def build_certificate(
         issue certificates.
     ``extra_ekus``
         append further EKU OIDs, for the purpose-exclusivity rules. Ignored when
-        ``extended_key_usage`` is given, which replaces the list outright.
+        ``extended_key_usage`` is given.
     ``issuer_name``
         issue under a DIFFERENT name, making the certificate no longer self-signed and
         therefore obliged to carry an Authority Key Identifier. The key is unchanged,
@@ -110,28 +129,23 @@ def build_certificate(
         self-signed certificates may carry it.
     ``organization_name``
         add an Organization to the subject and, when self-signed, the issuer.
+    ``extra_extensions``
+        append further extensions, non-critical, after the profile ones.
     """
     builder = (
         x509.CertificateBuilder()
         .subject_name(_name(common_name, organization_name))
         .issuer_name(_name(issuer_name) if issuer_name is not None else _name(common_name, organization_name))
         .public_key(private_key.public_key())
-        # PINNED, not random. x509.random_serial_number() made every test certificate
-        # and signature differ between runs, so exact wire assertions described a new
-        # fixture on every invocation. A suite that claims byte stability cannot seed
-        # itself from an RNG.
-        #
-        # Uniqueness does not matter here: nothing in this suite builds a CA, and no
-        # two certificates are ever compared by serial.
+        # Pinned, not random: a random serial changes every certificate and signature
+        # between runs, and the exact wire assertions need byte-stable fixtures.
         .serial_number(0xC2A7E47_C0FFEE)
         .not_valid_before(not_before)
         .not_valid_after(not_after)
     )
 
-    # conformant=False takes the CA branch below and reaches none of the knobs, so a
-    # caller combining them is asking for something this builder cannot make. Silently
-    # ignoring an argument is how a test comes to assert something about a certificate it
-    # did not build.
+    # conformant=False takes the CA branch, which reads none of these. Refuse the mix
+    # rather than return a certificate the caller did not ask for.
     varied = (
         not key_usage,
         not basic_constraints,
@@ -139,6 +153,8 @@ def build_certificate(
         key_cert_sign,
         extra_ekus,
         extended_key_usage is not None,
+        authority_key_identifier,
+        extra_extensions,
     )
     if not conformant and any(varied):
         msg = "conformant=False ignores the profile knobs; build a conformant certificate and vary it instead"
@@ -148,12 +164,9 @@ def build_certificate(
         ekus = [C2PA_CLAIM_SIGNING_EKU.dotted_string, *extra_ekus] if extended_key_usage is None else extended_key_usage
         if basic_constraints:
             builder = builder.add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-        builder = builder.add_extension(
-            x509.ExtendedKeyUsage([x509.ObjectIdentifier(oid) for oid in ekus]), critical=False
-        )
-        # Added SECOND so key_usage=False simply skips it. CertificateBuilder is
-        # append-only, so "absent" has to mean "never added" -- and 14.5.1.1
-        # distinguishes absent from present-but-wrong, so the case must be real.
+        builder = builder.add_extension(eku_extension([x509.ObjectIdentifier(oid) for oid in ekus]), critical=False)
+        # key_usage=False omits the extension. 14.5.1.1 treats absent and
+        # present-but-wrong (digital_signature=False) as different cases.
         if key_usage:
             builder = builder.add_extension(
                 x509.KeyUsage(
@@ -174,6 +187,8 @@ def build_certificate(
                 x509.AuthorityKeyIdentifier.from_issuer_public_key(private_key.public_key()),  # pyright: ignore[reportArgumentType] -- Ed25519 is one of the accepted key types
                 critical=False,
             )
+        for extension in extra_extensions:
+            builder = builder.add_extension(extension, critical=False)
     else:
         builder = builder.add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
 
@@ -195,10 +210,7 @@ def signing_key() -> Ed25519PrivateKey:
 
 @pytest.fixture(scope="session")
 def signer(signing_key: Ed25519PrivateKey, signing_certificate: x509.Certificate) -> Signer:
-    """The signer every end-to-end test marks with.
-
-    Here rather than in one test module because any public producer test needs it.
-    """
+    """The signer that end-to-end tests mark with."""
     return Signer(private_key=signing_key, certificates=(signing_certificate,))
 
 

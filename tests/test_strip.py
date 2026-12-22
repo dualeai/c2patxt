@@ -7,29 +7,23 @@ against the naive ``str``-slice this function exists to replace.
 from __future__ import annotations
 
 import pytest
-from cryptography import x509
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from c2patxt import MarkCorruptError, Provenance, UnencodableTextError, embed, locate, strip, verify
 from c2patxt.constants import MARKER
 from c2patxt.signing import Signer
+from tests._a8 import selectors
 from tests.conftest import DISCLOSURE, mark
 
 
-def _selectors_from_spec(payload: bytes) -> str:
-    """Encode bytes with A.8.3.1 literals, independent of the package codec."""
-    return "".join(chr(0xFE00 + value) if value < 0x10 else chr(0xE0100 + value - 0x10) for value in payload)
+def _wrapper_from_spec(version: int, payload: bytes) -> str:
+    """A literal A.8 wrapper: U+FEFF, then magic, version, big-endian length, payload."""
+    body = bytes.fromhex("4332504154585400") + bytes([version]) + len(payload).to_bytes(4, "big") + payload
+    return "\ufeff" + selectors(body)
 
 
 def _corrupt_wrapper_from_spec() -> str:
     """A literal A.8 wrapper header declaring unsupported version 2."""
-    body = bytes.fromhex("4332504154585400") + b"\x02\x00\x00\x00\x00"
-    return "\ufeff" + _selectors_from_spec(body)
-
-
-@pytest.fixture(scope="session")
-def signer(signing_key: Ed25519PrivateKey, signing_certificate: x509.Certificate) -> Signer:
-    return Signer(private_key=signing_key, certificates=(signing_certificate,))
+    return _wrapper_from_spec(2, b"")
 
 
 @pytest.mark.parametrize(
@@ -39,7 +33,7 @@ def signer(signing_key: Ed25519PrivateKey, signing_certificate: x509.Certificate
         "Rapport sur l'été 漢字",
         "مرحبا שלום",
         "café",
-        "emoji 👨‍👩‍👧‍👦 zwj",
+        "emoji \U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466 zwj",
         "",
     ],
 )
@@ -48,7 +42,7 @@ def test_strip_returns_the_original_text(text: str, signer: Signer) -> None:
     assert strip(mark(text, signer)) == text
 
 
-def test_the_naive_string_slice_is_wrong_and_strip_is_not() -> None:
+def test_the_naive_string_slice_is_wrong_and_strip_is_not(signer: Signer) -> None:
     """The exact failure strip() exists to prevent, demonstrated side by side.
 
     Span holds BYTE offsets. Slicing a str with them drops too few characters on
@@ -57,12 +51,7 @@ def test_the_naive_string_slice_is_wrong_and_strip_is_not() -> None:
     document UNMARKED rather than corrupt, and would be baked permanently inside the
     next mark's hashed text.
     """
-    key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
-    from tests.conftest import build_certificate
-
-    marked = embed(
-        "Rapport sur l'été 漢字", Signer(private_key=key, certificates=(build_certificate(key),)), DISCLOSURE
-    )
+    marked = mark("Rapport sur l'été 漢字", signer)
 
     span = locate(marked)
     assert span is not None
@@ -75,12 +64,12 @@ def test_the_naive_string_slice_is_wrong_and_strip_is_not() -> None:
 
 def test_stripping_unmarked_text_changes_nothing() -> None:
     """Absence is not an error, and must not be a surprise."""
-    for text in ("", "plain prose", "❤️ emoji selectors", "﻿leading BOM"):
+    for text in ("", "plain prose", "\u2764\ufe0f emoji selectors", "\ufeffleading BOM"):
         assert strip(text) == text
 
 
 def test_strip_then_embed_is_the_supported_re_marking_path(signer: Signer) -> None:
-    """What AlreadyMarkedError's message now tells the caller to do."""
+    """The path AlreadyMarkedError's message names: strip, then embed."""
     marked = mark("The original text.", signer)
     remarked = embed(strip(marked), signer, DISCLOSURE)
     assert verify(remarked).state is Provenance.VALID
@@ -101,12 +90,13 @@ def test_every_wrapper_is_removed_not_only_the_first(signer: Signer) -> None:
 def test_strip_refuses_a_corrupt_wrapper_rather_than_guessing() -> None:
     """Removing an unknown extent is guesswork, and guessing here silently truncates
     the caller's document."""
-    from c2patxt._selectors import bytes_to_selectors
-    from c2patxt.constants import MAGIC
+    with pytest.raises(MarkCorruptError, match="unsupported wrapper version 2"):
+        strip("Doc." + _corrupt_wrapper_from_spec())
 
-    corrupt = "Doc." + MARKER + bytes_to_selectors(MAGIC + b"\x02" + b"\x00\x00\x00\x00")
-    with pytest.raises(MarkCorruptError):
-        strip(corrupt)
+
+def test_strip_removes_a_literal_wrapper_between_non_ascii_text() -> None:
+    """The wrapper comes from A.8 literals, not from ``embed``, and sits mid-text."""
+    assert strip("été " + _wrapper_from_spec(1, b"\x00\x10\xff") + " 漢字") == "été  漢字"
 
 
 @pytest.mark.parametrize("corrupt_first", [False, True], ids=["valid-then-corrupt", "corrupt-then-valid"])

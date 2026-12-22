@@ -1,10 +1,8 @@
-"""Wire constants asserted against the specification and the vector file.
+"""Wire constants asserted against literals from the specification.
 
-These assertions matter more than they look. mutmut 3.x does not mutate code outside
-functions, so module-level constants -- exactly the off-by-one surface we care about
-(``<= 0x0F`` vs ``< 0x10``, ``0xE01EF`` vs ``0xE01F0``) -- are invisible to mutation
-testing. Asserting them directly, and cross-checking against the vector file, is the
-substitute.
+mutmut 3.x does not mutate code outside functions, so module-level constants -- where
+an off-by-one such as ``0xE01EF`` vs ``0xE01F0`` hides -- are invisible to mutation
+testing. These direct assertions are the substitute.
 """
 
 from __future__ import annotations
@@ -35,8 +33,8 @@ def test_length_field_is_big_endian_uint32() -> None:
     assert struct.pack(c.LENGTH_STRUCT_FORMAT, 0xFFFF) == b"\x00\x00\xff\xff"
 
 
-def test_marker_is_u_feff_and_not_a_literal() -> None:
-    assert c.MARKER == "﻿"
+def test_marker_is_u_feff() -> None:
+    assert c.MARKER == "\ufeff"
     assert len(c.MARKER) == 1
     assert c.MARKER.encode("utf-8") == b"\xef\xbb\xbf"
 
@@ -59,11 +57,7 @@ def test_selector_block_bounds_are_exact() -> None:
 def test_limits_bound_attacker_controlled_payloads() -> None:
     """A 32-bit length field does not override the accepted payload policy."""
     assert c.MAX_MANIFEST_LENGTH < 2**32
-    # BOTH the literal and the derivation. The derivation alone was unfalsifiable --
-    # character for character the definition in constants.py, with both operands imported
-    # from the module under test -- which left MAX_SELECTOR_RUN as the one constant in
-    # this file with no test that could fail, in a file whose whole purpose is that
-    # mutation testing cannot reach constants.
+    # The literal is what can fail; the derivation alone repeats constants.py.
     assert c.MAX_SELECTOR_RUN == 2_097_165
     assert c.MAX_SELECTOR_RUN == c.MAX_MANIFEST_LENGTH + c.HEADER_SIZE
     assert c.MAX_CBOR_DEPTH == 32

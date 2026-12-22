@@ -38,21 +38,19 @@ __all__ = [
 COSE_ALG_EDDSA = -8
 """COSE algorithm identifier for EdDSA (RFC 9053 2.2).
 
-From the IANA COSE Algorithms registry. The C2PA specification never states the
-numeric value, only the name, so citing IANA rather than C2PA here is deliberate.
+From the IANA COSE Algorithms registry: the C2PA specification names the algorithm
+but not its number.
 """
 
 C2PA_CLAIM_SIGNING_EKU = ObjectIdentifier("1.3.6.1.4.1.62558.2.1")
-"""``c2pa-kp-claimSigning`` (C2PA 14.4.1)."""
+"""``c2pa-kp-claimSigning`` (C2PA 14.4.1), for producers. ``verify`` does not require it."""
 
 
 #: Every value C2PA Table 12 (18.21.1, referenced by 18.28.2) admits for ``modelType``, verbatim.
 #:
-#: A reference list for producers, not a validator gate. 18.28.4 extends the socket
-#: with ``$model-type-choice /= tstr``, so Table 12 is open.
-#:
-#: :class:`ModelType` exposes a short convenience subset; this set retains Table 12's
-#: full producer vocabulary.
+#: A reference list for producers, not a validator gate: 18.28.4 extends the socket
+#: with ``$model-type-choice /= tstr``, so Table 12 is open. :class:`ModelType` names
+#: a few of these values.
 MODEL_TYPES: Final = frozenset(
     {
         "c2pa.types.model",
@@ -102,18 +100,16 @@ class ModelType:
     ``modelType`` is the ONLY required field of the assertion, and 18.28.2 says its
     value "is an enumeration of AI model types defined in Table 12".
 
-    TABLE 12 ENUMERATES MODEL *FORMATS*, NOT GENERATION MODES. It is a list of
-    serialization frameworks -- caffe, onnx, pytorch, tensorflow, and twenty more --
-    headed by the generic ``c2pa.types.model``. Generation mode belongs in the
-    ``c2pa.created`` action's ``digitalSourceType`` field, not in ``modelType``.
+    TABLE 12 ENUMERATES MODEL *FORMATS*, NOT GENERATION MODES: serialization
+    frameworks such as caffe, onnx, pytorch and tensorflow, headed by the generic
+    ``c2pa.types.model``. Generation mode belongs in the ``c2pa.created`` action's
+    ``digitalSourceType`` field, not in ``modelType``.
 
     Use :data:`GENERIC` unless you know the serialization format of the model that
     produced the text, which for a hosted API you generally do not.
     """
 
-    #: "AI/ML model which is not described by any other model type" -- Table 12's own
-    #: description of the generic value, quoted verbatim. The right answer
-    #: when the format is unknown, which for text generation it usually is.
+    #: Table 12: "AI/ML model which is not described by any other model type".
     GENERIC = "c2pa.types.model"
 
     HUGGINGFACE_TRANSFORMERS = "c2pa.types.model.huggingface.transformers"
@@ -184,11 +180,12 @@ class Signer:
     misconfigured deployment fails at startup instead of on a request.
 
     Raises:
-        ValueError: the leaf's key is not Ed25519, the private key does not match the
-            leaf, or ``certificates`` is empty.
-        ProfileError: a carried certificate fails the C2PA 14.5.1.1 profile. A subclass
-            of both ``C2paTextError`` and ``ValueError``, so either catch works. Pass
-            ``allow_nonconformant=True`` to hold a development certificate instead.
+        ValueError: ``certificates`` is empty, the leaf's key is not Ed25519, the
+            private key does not match the leaf, or a certificate is not directly
+            issued by the next one.
+        ProfileError: the leaf does not parse, or a carried certificate fails the C2PA
+            14.5.1.1 profile. A subclass of both ``C2paTextError`` and ``ValueError``.
+            ``allow_nonconformant=True`` skips the profile check, not the parse.
 
     THE VALIDITY PERIOD IS THE EXCEPTION. It changes while a service keeps one
     ``Signer``, so :func:`embed` checks every certificate against
@@ -203,9 +200,9 @@ class Signer:
     allow_nonconformant: bool = False
     """Skip the 14.5.1.1 profile check on the carried certificate chain.
 
-    Exists for negative tests and callers that deliberately carry a nonconforming
-    chain. The flag does not change the certificates or wire bytes; a conforming chain
-    remains conforming, while a nonconforming one may be rejected by validators.
+    For negative tests and callers that deliberately carry a nonconforming chain. The
+    flag changes no emitted byte. ``verify`` reports a nonconforming chain as
+    ``signingCredential.invalid``.
     """
 
     def __post_init__(self) -> None:
@@ -213,19 +210,16 @@ class Signer:
             msg = "Signer.certificates must contain at least the leaf certificate, leaf first (x5chain, 14.2)"
             raise ValueError(msg)
 
-        # The opt-out permits a profile violation, not an unreadable signing key.
+        # allow_nonconformant permits a profile violation, not an unreadable leaf.
         try:
             leaf_key = self.certificates[0].public_key()
         except CERTIFICATE_PARSE_ERRORS as exc:
             msg = f"x5chain[0] leaf certificate could not be parsed: {exc}"
             raise ProfileError(msg) from exc
 
-        # 13.2.1 scopes "Ed25519 instance only. No other EdDSA instances are allowed"
-        # WITHIN EdDSA; its allowed list also carries ES256/384/512 and PS256/384/512, so
-        # accepting Ed25519 alone is this package's restriction and the message says so.
-        # Keys must be "on the edwards25519 elliptic curve". Ed448 shares the
-        # COSE alg identifier -8, so checking the algorithm name alone is not enough
-        # -- cose-wg's own eddsa-sig-02 vector is Ed448 and would otherwise pass.
+        # Signing with Ed25519 only is this package's choice; 13.2.1 also allows ES and
+        # PS. Check the key type, not the COSE alg: Ed448 shares alg -8, and 13.2.1
+        # allows "Ed25519 instance only".
         if not isinstance(leaf_key, Ed25519PublicKey):
             msg = (
                 f"the leaf certificate holds a {type(leaf_key).__name__}; this package signs "
@@ -234,12 +228,10 @@ class Signer:
             )
             raise ValueError(msg)
 
-        # Verify the pairing in BOTH directions. The certificate profile in 14.5.1.1
-        # constrains subjectPublicKeyInfo for id-ecPublicKey and RSA but has NO
-        # parallel clause for id-Ed25519, so this check is ours to add.
-        # No separate length check: the isinstance above already guarantees an
-        # edwards25519 point, and Ed25519PublicKey.public_bytes_raw() is 32 bytes by
-        # construction. A guard that cannot fire reads as a check and is not one.
+        # A key that does not match the leaf would sign marks that never verify.
+        # 14.5.1.1 constrains subjectPublicKeyInfo for EC and RSA keys but says nothing
+        # for Ed25519, so this check is ours. No length check: the isinstance above
+        # already guarantees a 32-byte key, and a guard that cannot fire is not a check.
         expected = leaf_key.public_bytes_raw()
         actual = self.private_key.public_key().public_bytes_raw()
         if expected != actual:
@@ -253,10 +245,8 @@ class Signer:
         for child_index, (child, parent) in enumerate(zip(self.certificates, self.certificates[1:], strict=False)):
             _check_chain_link(child, parent, child_index)
 
-        # This package applies its verifier profile by default. C2PA 13.2.5 says a
-        # validator-capable generator SHOULD validate and MAY still sign; the explicit
-        # allow_nonconformant option is that escape hatch for test and migration work.
-        # Unreadable key material was already refused above and is not covered by it.
+        # 13.2.5: a generator that can validate should check its credential, and may
+        # still sign with one that fails. allow_nonconformant makes that choice.
         if not self.allow_nonconformant:
             check_certificate_chain_profile(self.certificates)
 

@@ -1,15 +1,12 @@
 """
 ``extract``: parse the manifest store out of marked text.
 
-This PARSES. It does not verify. An extracted manifest is attacker-controlled data,
-and the split exists so that someone can inspect a manifest that failed verification
--- to see which certificate signed it, or why a hash mismatched -- without having to
-bypass the library to do it. If ``extract`` ever starts returning something a caller
-could mistake for a verified result, the design has drifted.
+This parses; it does not verify. An extracted manifest is attacker-controlled data.
+The split lets a caller inspect a manifest that failed verification, for example to
+see which certificate signed it, without going around the package.
 
-Absence is never an exception. Most text ever written is unmarked; a library that
-raises on the common case is one people wrap in a bare ``except``, and a bare
-``except`` is how a genuine corruption gets swallowed.
+Absence is never an exception: most text is unmarked, and a function that raises on
+the common case gets wrapped in a bare ``except`` that also hides real corruption.
 """
 
 from __future__ import annotations
@@ -50,10 +47,10 @@ _MANIFEST_PART_UUIDS = {
 
 
 def _reparse(payload: bytes) -> tuple[JumbfBox, int]:
-    """Re-wrap a nested superbox payload with a header so it can be parsed.
+    """Put a box header back on a nested superbox payload so it can be parsed.
 
-    ``_jumbf`` keeps nested superboxes opaque so it stays a pure box codec; the
-    length is recomputed here rather than trusted from the parent.
+    ``_jumbf`` keeps nested superboxes opaque. The length comes from the payload, not
+    from the parent.
     """
     header = (_SUPERBOX_HEADER + len(payload)).to_bytes(4, "big") + _jumbf.TBOX_SUPERBOX
     return parse_superbox(header + payload)
@@ -88,17 +85,15 @@ def _children_with_bytes(
     *,
     recognizes: Callable[[JumbfBox], bool] | None = None,
 ) -> dict[str, tuple[JumbfBox, bytes]]:
-    """As :func:`_children`, but keeping each child's RAW hashable bytes.
+    """As :func:`_children`, but keeping each child's raw bytes.
 
-    The bytes are the nested superbox payload -- the serialized box with its own
-    LBox+TBox stripped -- which is exactly what C2PA 8.4.2.3 hashes. They must be
-    carried through from the parse rather than re-serialized later: re-serializing
-    would hash OUR encoding of the box, not the bytes that actually arrived, and an
-    attacker who can make those two differ can substitute an assertion at will.
+    The bytes are the nested superbox payload, without its own LBox and TBox: what
+    C2PA 8.4.2.3 hashes. They are kept from the parse, not re-serialized: hashing our
+    own encoding instead of the bytes that arrived would let an attacker who can make
+    the two differ substitute an assertion.
 
-    A duplicate label inside one structural map is rejected, not overwritten. Otherwise
-    a later assertion or claim box could silently replace the bytes the signed links
-    name. Manifest-store selection is handled separately by 15.5.1, before this helper.
+    A duplicate label is rejected, not overwritten, so a later box cannot replace the
+    bytes a signed link names.
     """
     out: dict[str, tuple[JumbfBox, bytes]] = {}
     for tbox, payload in box.content:
@@ -113,8 +108,8 @@ def _children_with_bytes(
             if label == LABEL_CLAIM:
                 code = StatusCode.CLAIM_MULTIPLE
             elif what == "the assertion store":
-                # 8.4.1 makes a duplicated assertion-label path unresolved. It is not
-                # a second claim box, so 15.6.1's claim.multiple does not apply.
+                # 8.4.1: a label shared by several child boxes leaves the reference
+                # unresolved. It is not a second claim, so not claim.multiple.
                 code = StatusCode.ASSERTION_MISSING
             else:
                 code = StatusCode.GENERAL_ERROR
@@ -185,19 +180,17 @@ def _reject_json_constant(value: str) -> object:
 
 
 def _json_ld_assertion(box: JumbfBox, label: str) -> _cbor.CborValue | None:
-    """Decode an assertion whose specified content type is JSON-LD.
+    """Decode a metadata or repository-receipt assertion, which is JSON-LD.
 
-    C2PA 18.17.2 requires each metadata assertion to contain exactly one JSON
-    content box. Table 7 also defines ``c2pa.repository-receipt`` as JSON-LD. The
-    ``__N`` suffix handling follows 6.4, while other custom JSON assertions remain
-    opaque to this standard-assertion parser.
+    Returns ``None`` for any other label. C2PA 18.17.2 requires each metadata
+    assertion to hold a single JSON content box, and Table 7 (18.4) also lists
+    ``c2pa.repository-receipt`` as JSON-LD. Labels match with 6.4's ``__N`` suffix.
+    Other JSON assertions are left undecoded.
 
     Raises:
-        MarkCorruptError: the JSON is not well-formed. It carries
-            ``assertion.json.invalid``, which 15.10.3.1 names for non-conforming JSON.
-            RFC 8259 defines a JSON text as any serialized JSON value, so arrays,
-            strings, numbers, booleans and null are not rejected here as a schema
-            check.
+        MarkCorruptError: ``assertion.json.invalid`` (15.10.3.1) when the box is not
+            one ``json`` content box or the JSON is not well-formed. Any JSON value
+            is accepted, not only an object: RFC 8259 calls each a JSON text.
     """
     base = _base_label(label)
     if not base.endswith(".metadata") and base != ASSERTION_REPOSITORY_RECEIPT:
@@ -207,15 +200,12 @@ def _json_ld_assertion(box: JumbfBox, label: str) -> _cbor.CborValue | None:
         raise MarkCorruptError(msg, 0, code=StatusCode.ASSERTION_JSON_INVALID)
     payload = box.content[0][1]
     try:
-        # json.loads without object hooks returns exactly the scalar/list/text-keyed
-        # map union CborValue accepts. Traversing the full attacker tree again merely
-        # to restate that stdlib contract would double the parse work.
+        # Without object hooks json.loads returns only values CborValue admits, so
+        # the result needs no second walk to narrow its type.
         return json.loads(payload, parse_constant=_reject_json_constant)  # pyright: ignore[reportAny]
     except (RecursionError, ValueError) as exc:
-        # 15.10.3.1 names a code for each serialization: "not well-formed CBOR or is
-        # non-conforming JSON... assertion.cbor.invalid or assertion.json.invalid".
-        # assertion.missing would say the store LACKS an assertion the claim named; the
-        # store has it, and it does not parse.
+        # 15.10.3.1: "not well-formed CBOR or is non-conforming JSON ...
+        # assertion.cbor.invalid or assertion.json.invalid".
         msg = f"assertion {label!r} is not well-formed JSON"
         raise MarkCorruptError(msg, 0, code=StatusCode.ASSERTION_JSON_INVALID) from exc
 
@@ -249,27 +239,21 @@ def _content(
 
 
 def _parse_assertions(assertion_store: JumbfBox | None) -> tuple[dict[str, _cbor.CborValue], dict[str, bytes]]:
-    """Decode every assertion, returning both the values and the raw box bytes.
+    """Decode every assertion, returning the decoded values and the raw box bytes.
 
-    The raw bytes are what 8.4.2.3 hashes, so they are carried alongside the decoded
-    values rather than re-serialized later: re-encoding a decoded assertion would hash
-    our encoder's output instead of what actually arrived, which is the whole point of
-    the hashed-URI check.
+    The raw bytes are what 8.4.2.3 hashes (see :func:`_children_with_bytes`). With no
+    assertion store, both maps are empty and the claim's links fail at validation.
 
-    An assertion store may be absent entirely; the claim's own links then fail, which
-    is where that is reported.
+    An assertion with neither a ``cbor`` nor a ``json`` box, such as an embedded-file
+    ``bfdb``/``bidb`` assertion, keeps its raw bytes and has no decoded value. 11.1.4
+    permits any JUMBF content type in an assertion, and in 2.4 a claim generator's
+    icon lives in one, which 15.10.3.3 must still reach.
 
     Raises:
-        MarkCorruptError: an assertion's ``cbor`` box is invalid CBOR
-            (``assertion.cbor.invalid``, 15.10.3.1), or a JSON-LD assertion's ``json``
-            box is not well-formed JSON (``assertion.json.invalid``),
-            or the assertion store holds two boxes under one label, which makes the
-            claim's linked assertion path unresolved and reports ``assertion.missing``.
-
-    An assertion carrying neither -- a ``bfdb``/``bidb``/``uuid`` box, for example -- does not
-    raise. It keeps its raw bytes, so the hashed URI still authenticates it and the
-    undeclared check still sees it, and simply has no decoded value. 11.1.4 permits any
-    JUMBF content type in an assertion.
+        MarkCorruptError: an assertion's ``cbor`` box is not well-formed CBOR, or it
+            has two (``assertion.cbor.invalid``, 15.10.3.1); a JSON-LD assertion
+            fails :func:`_json_ld_assertion` (``assertion.json.invalid``); or the store
+            holds two boxes under one label (``assertion.missing``, 8.4.1).
     """
     assertions: dict[str, _cbor.CborValue] = {}
     assertion_bytes: dict[str, bytes] = {}
@@ -277,12 +261,10 @@ def _parse_assertions(assertion_store: JumbfBox | None) -> tuple[dict[str, _cbor
         return assertions, assertion_bytes
 
     for label, (box, raw_box) in _children_with_bytes(assertion_store, "the assertion store").items():
-        # Record every assertion by raw bytes, whatever content type it carries.
         assertion_bytes[label] = raw_box
 
-        # JSON-LD FIRST for a metadata assertion. 18.17.2 says it "shall contain a
-        # single JSON content type box". A second content representation would leave
-        # the authenticated assertion value ambiguous.
+        # JSON-LD first: 18.17.2 says a metadata assertion "shall contain a single JSON
+        # content type box", so it must not also be read as CBOR.
         metadata = _json_ld_assertion(box, label)
         if metadata is not None:
             assertions[label] = metadata
@@ -290,31 +272,20 @@ def _parse_assertions(assertion_store: JumbfBox | None) -> tuple[dict[str, _cbor
 
         payload = _content(box, b"cbor", duplicate_code=StatusCode.ASSERTION_CBOR_INVALID)
         if payload is None:
-            # 11.1.4: an assertion's content box "should be CBOR ..., JSON ..., Embedded
-            # File Content Type (bfdb & bidb) or UUID Content Type (uuid) though any
-            # Content Type defined in JUMBF ... is permitted." At 2.4 this is not an
-            # edge case -- data boxes were replaced by embedded data assertions, so a
-            # claim generator's icon lives in a bfdb/bidb assertion. Rejecting those
-            # made a conforming manifest unparseable and left 15.10.3.3's icon check
-            # unable to reach the box it validates.
+            # 11.1.4: "any Content Type defined in JUMBF ... is permitted".
             continue
         try:
-            # 18.1 constrains what a claim generator EMITS. The validator rule in
-            # 15.10.3.1 is narrower: reject content that is not well-formed CBOR,
-            # with well-formed defined by RFC 8949 Appendix C. Accept a well-formed,
-            # non-deterministic serialization and authenticate its exact raw box bytes;
-            # re-encoding here would change what the hashed URI covers. The decoder
-            # also rejects duplicate map keys, which RFC 8949 calls invalid even when
-            # their bytes satisfy the well-formed grammar.
+            # 18.1 binds what a claim generator emits. The validator rule, 15.10.3.1,
+            # rejects only CBOR that is not well-formed (RFC 8949 Appendix C), so a
+            # non-deterministic encoding is accepted; the hash covers its raw bytes.
+            # Duplicate map keys are still rejected: RFC 8949 calls them invalid.
             assertions[label] = _cbor.loads(payload, deterministic=False)
         except _cbor.CborDecodeError as exc:
             # 15.10.3.1: "If the content of a standard assertion is not well-formed
             # CBOR or is non-conforming JSON, the claim shall be rejected with a
             # failure code of assertion.cbor.invalid or assertion.json.invalid."
-            # Caught HERE for the same reason the claim's decode is: the blanket
-            # handler in parse_manifest_store would report
-            # manifest.text.corruptedWrapper, which is 15.12.1.3.2's code for a damaged
-            # selector run, not for an intact wrapper around a malformed assertion.
+            # The handler in parse_manifest_store catches only JumbfError, so an
+            # uncaught CborDecodeError would escape verify().
             msg = f"assertion {label!r} is not valid CBOR: {exc}"
             raise MarkCorruptError(msg, 0, code=StatusCode.ASSERTION_CBOR_INVALID) from exc
     return assertions, assertion_bytes
@@ -324,10 +295,8 @@ def parse_manifest_store(raw: bytes) -> ManifestStore:
     """Parse serialized JUMBF into a :class:`ManifestStore`.
 
     Raises:
-        MarkCorruptError: if the structure is not a well-formed C2PA manifest store.
-            The JUMBF and CBOR layers raise their own error types; they are
-            translated here so a caller has one exception type to catch, carrying
-            the C2PA status code.
+        MarkCorruptError: the structure is not a well-formed C2PA manifest store. JUMBF
+            and CBOR errors are translated into it, with the matching status code.
     """
     try:
         store, end = parse_superbox(raw)
@@ -340,19 +309,15 @@ def parse_manifest_store(raw: bytes) -> ManifestStore:
         _require_c2pa_description(store, "the C2PA Manifest Store")
 
         # 15.5.1: "The last C2PA Manifest superbox in the C2PA Manifest Store
-        # superbox shall be considered the active manifest." Do not collapse the store
-        # into a label-keyed map before applying that ordered rule.
+        # superbox shall be considered the active manifest." An order rule, so the
+        # store is not first collapsed into a label-keyed map.
         manifest = _active_manifest(store)
         label = _require_c2pa_description(manifest, "the active C2PA Manifest")
         parts = _children(manifest, f"manifest {label}", _is_manifest_part)
 
-        # 15.11.3.3: "Locate the claim, as described in Locating and Validating the
-        # Claim. If unable to, reject claim with a claim.missing failure code." BOTH
-        # branches are "unable to locate": a box that is not there, and a box that is
-        # there, correctly labelled, and holds nothing. Reported as claim.missing
-        # rather than as the wrapper's own manifest.text.corruptedWrapper, which
-        # describes damage to the selector run and would send an investigator looking
-        # for text corruption that is not present.
+        # 15.11.3.3: "Locate the claim ... If unable to, reject claim with a
+        # claim.missing failure code." Both branches below are "unable to locate": no
+        # claim box, and a claim box with no cbor content.
         claim_box = parts.get(LABEL_CLAIM)
         if claim_box is None:
             msg = f"manifest carries no {LABEL_CLAIM} box"
@@ -365,32 +330,24 @@ def parse_manifest_store(raw: bytes) -> ManifestStore:
         signature_box = parts.get(LABEL_CLAIM_SIGNATURE)
         signature = _content(signature_box, b"cbor") if signature_box is not None else None
         if signature is None:
-            # 15.7 names a code for exactly this, so the carrier's default is wrong
-            # here: the wrapper is intact and the signature box is the thing absent.
+            # 15.7: claimSignature.missing. The wrapper itself is intact.
             msg = f"manifest carries no {LABEL_CLAIM_SIGNATURE} box"
             raise MarkCorruptError(msg, 0, code=StatusCode.CLAIM_SIGNATURE_MISSING)
 
         try:
-            # 10.1 requires deterministic output from a generator. Validation in
-            # 15.6.2 instead rejects claims that are not well-formed CBOR, as RFC
-            # 8949 Appendix C defines that term. Keep the received bytes verbatim
-            # for signature verification and accept well-formed alternative encodings
-            # rather than imposing the producer rule on a reader. Duplicate map keys
-            # remain invalid under RFC 8949 even when the grammar can parse them.
+            # 10.1 binds the generator; 15.6.2 rejects only a claim that is not
+            # well-formed CBOR. The signature covers the received bytes, so any
+            # well-formed encoding is accepted. Duplicate map keys are still rejected.
             claim = _cbor.loads(claim_bytes, deterministic=False)
         except _cbor.CborDecodeError as exc:
             # 15.6.2: "If the content of the claim is not well-formed CBOR, the claim
-            # shall be rejected with a failure code of claim.cbor.invalid." Caught
-            # HERE rather than by the blanket handler below, which would report
-            # manifest.text.corruptedWrapper and send an investigator looking for
-            # selector-run damage that is not present.
+            # shall be rejected with a failure code of claim.cbor.invalid." The handler
+            # below catches only JumbfError.
             msg = f"the claim is not valid CBOR: {exc}"
             raise MarkCorruptError(msg, 0, code=StatusCode.CLAIM_CBOR_INVALID) from exc
         if not isinstance(claim, dict):
-            # 15.6.2 separates the two: claim.cbor.invalid is for bytes that are not
-            # well-formed CBOR, claim.malformed for a claim that DECODED and is the
-            # wrong shape. An array where a map belongs is the second -- the CBOR is
-            # impeccable and the claim is not a claim.
+            # 15.6.2: claim.cbor.invalid is for bytes that are not well-formed CBOR,
+            # claim.malformed for a claim that decodes to the wrong shape.
             msg = "claim is not a CBOR map"
             raise MarkCorruptError(msg, 0, code=StatusCode.CLAIM_MALFORMED)
 
@@ -398,8 +355,7 @@ def parse_manifest_store(raw: bytes) -> ManifestStore:
         assertions, assertion_bytes = _parse_assertions(assertion_store)
 
     except JumbfError as exc:
-        # One exception type for the caller. The underlying position is preserved in
-        # the message rather than being silently dropped.
+        # The JUMBF byte offset stays in the message.
         raise MarkCorruptError(f"malformed manifest store: {exc}", 0) from exc
 
     return ManifestStore(
@@ -420,15 +376,14 @@ def extract(text: str) -> ManifestStore | None:
     call :func:`verify` before relying on anything in it.
 
     Raises:
-        MarkCorruptError: a wrapper's magic number matched but the wrapper or the
-            manifest inside it is malformed, or the text carries MORE THAN ONE wrapper
-            (``manifest.text.multipleWrappers``). Absence of a mark is not an error and
-            never raises.
+        MarkCorruptError: a wrapper's magic matched but the wrapper or its manifest is
+            malformed, or the text carries more than one wrapper
+            (``manifest.text.multipleWrappers``).
+        UnencodableTextError: ``text`` cannot be encoded as UTF-8.
 
-    Plural wrappers are refused because extraction performs no binding validation and
-    therefore cannot apply 15.12.1.3.1's exclusion-based selection. Use :func:`verify`
-    to select and authenticate a matching manifest. Use :func:`locate` to inspect
-    wrapper spans without choosing a manifest.
+    Several wrappers are refused because choosing among them needs 15.12.1.3.1's
+    exclusion match, which is binding validation. :func:`verify` does that;
+    :func:`locate` gives the spans without choosing.
     """
     matches = find_wrappers(text)
     if not matches:

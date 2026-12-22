@@ -14,15 +14,14 @@ depends on the software that shows the text.
   accent; the signature covers that form.
 - `verify` checks the signature and the mark's tie to the text. It needs no key or
   account, makes no network calls of its own, and returns `TRUSTED`, `VALID`, `INVALID`
-  or `UNMARKED`. A correct mark made with a self-signed certificate verifies as `VALID`.
+  or `UNMARKED`. A correct mark made with a self-signed certificate verifies as `VALID`;
   `TRUSTED` needs trust anchors you supply (the certificates you choose to trust) and an
   [evaluator](#reaching-trusted) that accepts the mark's certificate chain.
 - `extract`, `locate` and `strip` read, find and remove a mark.
 - One direct runtime dependency in the base install, `cryptography`. Tested on CPython
   3.10 to 3.14, on Linux (arm64) and macOS (`.github/workflows/test.yml`).
 - [Conformance vectors](https://github.com/dualeai/c2patxt/blob/main/tests/vectors/README.md):
-  one plain-text CC0 file of test records for a mark's byte layout, so an implementation
-  in any language can check how it writes and reads marks.
+  CC0 test records for the mark's byte layout, for implementations in any language.
 
 c2patxt implements **C2PA Technical Specification 2.4 (2026-04-01), HTML build
 `c7e55d5a`, Annex A.8 "Embedding Manifests into Unstructured Text"**, and is not a C2PA
@@ -46,9 +45,8 @@ $ pip install c2patxt
 ## Quickstart
 
 Make a signing certificate, mark text, and verify it. `tests/test_readme_examples.py`
-runs this block and each later block that starts "Continues the quickstart". It also
-checks the [status codes](#status-codes) and the mark size this page gives against the
-mark this block makes.
+runs this block and each later block that starts "Continues the quickstart", and checks
+the [status codes](#status-codes) and mark size this page gives against this mark.
 
 ```python
 import datetime
@@ -97,9 +95,8 @@ def build_leaf(key):
             ),
             critical=True,
         )
-        # Required: Signer raises ProfileError if Extended Key Usage is absent or
-        # empty (C2PA 14.5.1.1). This value is advised, not required; see
-        # "Signing certificate".
+        # Signer raises ProfileError without a non-empty Extended Key Usage (C2PA
+        # 14.5.1.1). This value is advised, not required; see "Signing certificate".
         .add_extension(x509.ExtendedKeyUsage([C2PA_CLAIM_SIGNING_EKU]), critical=False)
         .sign(key, None)  # None: Ed25519 has no separate hash to choose
     )
@@ -130,10 +127,9 @@ match result.state:
 `locate(text)` returns the position of the first intact mark as a `Span` of UTF-8 byte
 offsets, not `str` indexes; it does not parse the manifest.
 
-`embed` refuses text that already carries a mark and raises `AlreadyMarkedError`; to
-mark it again, call `embed(strip(text), signer, disclosure)`. `strip(embed(x))` returns
-the NFC form of `x`, which is `x` itself when `x` is already NFC
-(`tests/test_properties.py::test_strip_undoes_embed_up_to_normalization`).
+`embed` raises `AlreadyMarkedError` on text that already carries a mark; to mark it
+again, call `embed(strip(text), signer, disclosure)`. `strip(embed(x))` returns the NFC
+form of `x` (`tests/test_properties.py::test_strip_undoes_embed_up_to_normalization`).
 
 Store and send `marked` as UTF-8, exactly as `embed` returned it. A byte-order mark in
 front, a change of line endings, or anything after the mark, even one newline, makes the
@@ -141,8 +137,6 @@ mark verify as `INVALID`
 (`tests/test_verify.py::test_a_change_made_on_save_invalidates_the_mark`).
 
 ## Checking a document you received
-
-To check a file:
 
 ```python
 # Stands alone: needs only c2patxt and the file.
@@ -154,13 +148,13 @@ result = verify(pathlib.Path("document.txt").read_bytes().decode("utf-8-sig"))
 print(result.state.value)  # "trusted", "valid", "invalid" or "unmarked"
 ```
 
-Read the bytes and decode them yourself. Text mode turns each `\r\n` into `\n`, so the
-text before the mark gets shorter and the document verifies as `INVALID`
+Read the bytes and decode them yourself. Text mode turns each `\r\n` into `\n`, which
+shortens the text before the mark, and the document verifies as `INVALID`
 (`tests/test_verify.py::test_text_mode_newline_translation_invalidates_a_crlf_document`).
-`"utf-8-sig"` drops a byte-order mark that some editors add when they save a file; kept,
-it counts as text before the mark, and the result is `INVALID` too
+`"utf-8-sig"` drops a byte-order mark that some editors add on save; kept, it counts as
+text before the mark, and the result is `INVALID` too
 (`tests/test_verify.py::test_decoding_with_utf_8_sig_drops_a_saved_byte_order_mark`).
-It also removes a U+FEFF that was the first character of the signed text, which makes
+It also drops a U+FEFF that was the first character of the signed text, which makes
 such a mark `INVALID`.
 
 ## What a result proves
@@ -175,13 +169,12 @@ accurate, that what the manifest declares is true, or who the signer is. Identit
 depends on the trust anchors and evaluator you supply.
 
 **`UNMARKED` says nothing about origin.** Most text is unmarked: human writing, text from
-a model that does not mark, and text whose mark was removed. Email signing (DKIM) works
-the same way: unsigned mail is not forged mail.
+a model that does not mark, and text whose mark was removed.
 
 ## Showing a result to users
 
-Your application chooses the words people see: c2patxt is a library, with no command
-line or user interface. Use this wording for each state:
+c2patxt has no command line or user interface; your application chooses the words
+people see. Use this wording:
 
 | State | Say | Do not say |
 | --- | --- | --- |
@@ -229,12 +222,11 @@ for unmarked text.
 
 ### Status codes
 
-`result.state` answers "is this good?". The codes say which rules ran and how each came
-out, in three lists: `success`, `failure` and `informational`; `result.codes()` returns
-all three as one `tuple[StatusCode, ...]`. C2PA calls each statement in the manifest an
-*assertion*, and the signed part that lists the assertions by hash the *claim*; status
-code names use both words. The quickstart mark, verified with no `context` argument,
-gives:
+Status codes say which rules ran and how each came out, in three lists: `success`,
+`failure` and `informational`; `result.codes()` returns all three as one
+`tuple[StatusCode, ...]`. Code names use two C2PA words: an *assertion* is one statement
+in the manifest, and the *claim* is the signed part that lists the assertions by hash.
+The quickstart mark, verified with no `context` argument, gives:
 
 ```text
 state:         valid
@@ -283,16 +275,12 @@ by a certificate authority (CA), building and checking the path is your evaluato
 
 ## Marking text
 
-The quickstart signs with a certificate it makes as it runs. In production you need a
-certificate that meets the C2PA profile, your own key, and a declaration of what made
-the text.
-
 ### Signing certificate
 
 When you build a `Signer`, it checks the certificate chain against the C2PA 14.5.1.1
-profile. For a certificate that breaks a rule it raises `ProfileError`, which names the
-rule, so you see the problem before you sign any text. `verify` reports the same
-failures as `signingCredential.invalid`. The leaf certificate must:
+profile and raises `ProfileError`, naming the rule, for a certificate that breaks one.
+`verify` reports the same failures as `signingCredential.invalid`. The leaf certificate
+must:
 
 - carry Key Usage with `digitalSignature`, and not `keyCertSign`;
 - have no Basic Constraints, or Basic Constraints with `cA` false;
@@ -305,10 +293,9 @@ accepts all seven algorithms that C2PA 13.2.1 lists.
 
 Include `C2PA_CLAIM_SIGNING_EKU` (OID `1.3.6.1.4.1.62558.2.1`; give that number to
 OpenSSL or your CA). 14.5.1.1 does not require it, but under 14.5.1.2 each verifier's
-trust policy chooses which EKUs it accepts. A verifier whose policy leaves yours out
-will not report `TRUSTED`; in c2patxt, your evaluator makes that choice. A leaf without
-the claim-signing EKU, such as one with only `id-kp-emailProtection`, still verifies as
-`VALID`
+trust policy chooses which EKUs it accepts for `TRUSTED`; in c2patxt, your evaluator
+makes that choice. A leaf without the claim-signing EKU, such as one with only
+`id-kp-emailProtection`, still verifies as `VALID`
 (`tests/test_trust.py::test_a_leaf_without_claim_signing_verifies_as_valid_but_untrusted`).
 
 `Signer(..., allow_nonconformant=True)` turns the profile check off, for testing the
@@ -343,9 +330,8 @@ only for a verifier whose anchors and evaluator accept its root; for everyone el
 verifies as `VALID`.
 
 `embed` raises `ValueError` if a certificate in the chain is not valid at the creation
-time
+time: now, unless you set `EmbedContext.when` (see [Options](#options))
 (`tests/test_embed.py::test_embed_refuses_to_sign_with_a_credential_outside_its_validity`).
-The creation time is now, unless you set `EmbedContext.when`; see [Options](#options).
 Marks verify as `VALID` only until a certificate in the chain expires; see
 [Certificate expiry](#certificate-expiry).
 
@@ -400,8 +386,7 @@ document.
 
 ## Errors
 
-What each function does with a bad mark. A mark's *framing* is the header that opens it
-and gives the manifest's length.
+A mark's *framing* is the header that opens it and gives the manifest's length.
 
 | Function | On a bad mark or marked text |
 | --- | --- |
@@ -419,11 +404,10 @@ mark over such text as `assertion.dataHash.malformed`.
 Catch `C2paTextError`: every exception c2patxt exports derives from it, `ProfileError`
 included. Bad configuration raises plain `ValueError`, for example a malformed
 `anchors_pem`, an unsupported `EmbedContext.algorithm`, or a certificate that is not
-valid at the creation time (`EmbedContext.when`).
+valid at the creation time.
 
-On a public endpoint, catch `MarkCorruptError` (from `extract`, `strip`, `locate` or
-`embed`) and answer with your own message, so that its detail, such as a byte position,
-does not reach the caller; see
+On a public endpoint, catch `MarkCorruptError` and answer with your own message, so that
+its detail, such as a byte position, does not reach the caller; see
 [SECURITY.md](https://github.com/dualeai/c2patxt/blob/main/SECURITY.md#in-scope).
 
 ## Properties and limits
@@ -442,13 +426,13 @@ does not reach the caller; see
 
 ### Unicode normalization
 
-Keep marked text in NFC, the form `embed` writes. NFD writes `é` as `e` plus a combining
-accent.
+Keep marked text in NFC, the form `embed` writes.
 
-Conversion to NFD keeps the mark, because variation selectors have no decomposed form,
-but it can make a document `INVALID` though no one changed its words. When the text
-before the mark grows in bytes, the byte range the manifest records no longer points at
-the mark, and `verify` reports `assertion.dataHash.malformed`
+Conversion to NFD, which writes `é` as `e` plus a combining accent, keeps the mark,
+because variation selectors have no decomposed form. But it can make a document
+`INVALID` though no one changed its words: when the text before the mark grows in bytes,
+the byte range the manifest records no longer points at the mark, and `verify` reports
+`assertion.dataHash.malformed`
 (`tests/test_normalization.py::test_decomposing_the_stored_text_invalidates_this_mark`).
 NFD does not change plain ASCII text, which stays `VALID`. NFKC and NFKD keep the mark
 too, but they also replace characters such as the ligature `ﬁ` with `fi`; that changes
@@ -485,15 +469,14 @@ expired between the two instants. An expired intermediate certificate has the sa
 effect (`tests/test_verify.py::test_an_expired_intermediate_invalidates_the_mark`).
 
 `now` must be timezone-aware; a naive datetime raises `ValueError` when you build the
-context. Without a fixed `now`, a result is correct only for the time you verified;
-verify again when you need a current answer.
+context.
 
 ### Resource limits
 
 Verification uses memory in proportion to its input. c2patxt sets no limit on input
 length, because only your application knows what a reasonable request is: cap the
 request size before you call `verify`. Four exported constants bound the parts an
-attacker controls. We chose them; the specification does not set them.
+attacker controls. We chose them; the specification sets none.
 [Deviations](https://github.com/dualeai/c2patxt/blob/main/docs/deviations.md#two-implementation-rules-outside-the-specification)
 gives their values and reasons.
 
@@ -501,9 +484,7 @@ gives their values and reasons.
 
 Article 50(2) of the EU AI Act requires providers of AI systems that generate synthetic
 text to mark it in a machine-readable form and make it detectable as artificially
-generated. Their technical solutions must be effective, interoperable, robust and
-reliable "as far as this is technically feasible". The obligation applies from 2 August
-2026 (Reg. (EU) 2024/1689, Art. 113).
+generated, from 2 August 2026 (Reg. (EU) 2024/1689, Art. 113).
 
 The Commission's [Guidelines on Article 50](https://digital-strategy.ec.europa.eu/en/library/guidelines-transparency-obligations-providers-and-deployers-ai-systems)
 say providers "must rely on publicly-available industry standard detection solutions
@@ -512,17 +493,16 @@ that allow any third party to implement detection" (C(2026) 7702 final, 5 Novemb
 conformance vectors are CC0, and checking a mark needs no key, account or service from
 Duale AI.
 
-c2patxt implements marking for text, one of several obligations in Article 50. Using it
-does not by itself make a deployment compliant; that is a question for your counsel. The
-exemptions, the transition dates and the legal weight of the Guidelines are in
+Marking text is one of several obligations in Article 50, and using c2patxt does not by
+itself make a deployment compliant. The exemptions, transition dates and legal weight
+of the Guidelines are in
 [C2PA compatibility](https://github.com/dualeai/c2patxt/blob/main/docs/c2pa-compatibility.md#why-this-exists-eu-ai-act-article-502).
 
 ## Specification and versions
 
 - This page cites build `c7e55d5a`, not just "2.4", because the published 2.4 HTML has
-  changed without a new version number;
-  [C2PA compatibility](https://github.com/dualeai/c2patxt/blob/main/docs/c2pa-compatibility.md#why-the-claim-cites-a-build-hash-and-not-just-24)
-  records the source commit we reviewed.
+  changed without a new version number
+  ([source commit](https://github.com/dualeai/c2patxt/blob/main/docs/c2pa-compatibility.md#why-the-claim-cites-a-build-hash-and-not-just-24)).
 - The specification says A.8 "remains under review and may be subject to change based
   on implementation feedback and interoperability testing".
 - c2patxt's tests check it against the specification and the conformance vectors, not
@@ -531,22 +511,20 @@ exemptions, the transition dates and the legal weight of the Guidelines are in
   it carries no conformance certification.
 - The Python API, the names in `c2patxt.__all__`, can change in any 0.x release
   ([supported versions](https://github.com/dualeai/c2patxt/blob/main/SECURITY.md#supported-versions));
-  any other name is private and can change at any time. The bytes `embed` writes
-  follow a stricter rule: a change to them is a MAJOR version of c2patxt and of the
-  vector file. Before 1.0, c2patxt's MAJOR is its second number:
-  the last such change shipped as v0.2.0, with vector file 2.0.0. Marks made by v0.1.2
-  still verify (`tests/test_vector_file.py::test_the_previous_major_wire_still_verifies`),
-  and `tests/test_vector_file.py::test_the_signed_manifest_bytes_are_exactly_what_they_were`
+  any other name is private. The bytes `embed` writes follow a stricter rule: a change
+  to them is a MAJOR version of c2patxt and of the vector file, and before 1.0 c2patxt's
+  MAJOR is its second number. The last such change shipped as v0.2.0, with vector file
+  2.0.0. Marks made by v0.1.2 still verify
+  (`tests/test_vector_file.py::test_the_previous_major_wire_still_verifies`), and
+  `tests/test_vector_file.py::test_the_signed_manifest_bytes_are_exactly_what_they_were`
   pins the signed manifest bytes for one fixed input.
 
 ## Security
 
-[SECURITY.md](https://github.com/dualeai/c2patxt/blob/main/SECURITY.md) lists c2patxt's
-security properties (no network calls from its own code, no settings read from the
-environment or files, no log records) and says what checks each one. It also says how to
-check the dependency, verify a release's attestations and report a vulnerability
-privately. It is the policy that Article 24(1) of the EU Cyber Resilience Act asks of an
-open-source steward.
+[SECURITY.md](https://github.com/dualeai/c2patxt/blob/main/SECURITY.md) says how to
+report a vulnerability privately and verify a release, and lists c2patxt's security
+properties with what checks each. It is the policy that Article 24(1) of the EU Cyber
+Resilience Act asks of an open-source steward.
 
 ## Documentation
 
@@ -559,17 +537,16 @@ open-source steward.
 | [conformance vectors](https://github.com/dualeai/c2patxt/blob/main/tests/vectors/README.md) | A.8 wire-format records, CC0, for implementations in other languages |
 | [robustness](https://github.com/dualeai/c2patxt/blob/main/docs/robustness.md) | What a marked document survives, measured, and how to reproduce the figures |
 | [implementation scope](https://github.com/dualeai/c2patxt/blob/main/docs/release-scope.md) | What c2patxt includes and excludes |
-| [security policy](https://github.com/dualeai/c2patxt/blob/main/SECURITY.md) | Security properties, release verification, and private reporting |
 | [contributing](https://github.com/dualeai/c2patxt/blob/main/CONTRIBUTING.md) | Testing rules, wire-format rules, and how maintainers release |
 | [test design](https://github.com/dualeai/c2patxt/blob/main/docs/mutation-audit.md) | Manual mutation method and test-layer rules |
 | [benchmarks](https://github.com/dualeai/c2patxt/blob/main/docs/benchmarks.md) | What the CodSpeed benchmarks measure |
+
 ## Build and test from source
 
 ```console
 $ git clone https://github.com/dualeai/c2patxt && cd c2patxt
 $ make install
 $ make test        # static checks + every test except the benchmarks
-$ make lint        # ruff format, ruff check --fix, pyright strict, vulture
 ```
 
 ## Licence

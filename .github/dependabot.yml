@@ -11,8 +11,7 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      # Rolling release-age delay for Dependabot. pyproject's fixed exclude-newer date
-      # serves lockfile reproducibility and is a separate control.
+      # Same 7-day release-age delay as pyproject's exclude-newer.
       default-days: 7
   - package-ecosystem: "github-actions"
     directory: "/"

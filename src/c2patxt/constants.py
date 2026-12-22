@@ -31,39 +31,32 @@ __all__ = [
 # =============================================================================
 
 MAGIC: Final = b"C2PATXT\x00"
-"""Wrapper magic number, 0x4332504154585400 (A.8.2.2).
-
-Stored as literal bytes rather than an integer so that serialization never depends
-on host integer width or byte order. This constant is also the package name.
-"""
+"""Wrapper magic number, 0x4332504154585400, ASCII ``C2PATXT\\0`` (A.8.2.2)."""
 
 VERSION: Final = 1
 """Wrapper version (A.8.2.2 fixes ``version = 1``).
 
-Distinct from the C2PA specification version. A wrapper carrying any other value is
-rejected with ``manifest.text.corruptedWrapper``; A.8 defines no other version, so
-tolerating one would mean guessing at a structure that does not exist.
+Not the C2PA specification version. Any other value is rejected with
+``manifest.text.corruptedWrapper``: A.8 defines no other version.
 """
 
 HEADER_SIZE: Final = 13
 """Bytes before the JUMBF payload: magic(8) + version(1) + manifestLength(4).
 
-The wrapper therefore occupies exactly ``HEADER_SIZE + manifestLength`` decoded
-bytes. That figure -- not the end of the contiguous selector run -- delimits the
-wrapper, so variation selectors the author wrote immediately afterwards are not
-swallowed into it.
+A wrapper is exactly ``HEADER_SIZE + manifestLength`` decoded bytes long, however
+long the selector run that holds it.
 """
 
 MARKER: Final = "\ufeff"
 """U+FEFF, the mandatory single-character prefix (A.8.4.1).
 
-Spelled as an escape, never as a literal: an invisible character in source is
-unreviewable. Note that a leading UTF-8 byte-order mark is also U+FEFF and will be
-scanned as a wrapper candidate; it is rejected on the magic check, not specially.
+Spelled as an escape: an invisible character in source cannot be reviewed. A
+leading byte-order mark is also U+FEFF; the magic check rejects it like any other
+candidate.
 """
 
-# manifestLength is a big-endian unsigned 32-bit integer. A.8.2.2 declares it in
-# ISO-BMFF class syntax; the local A.8 fixture pins that chosen reading of the wire.
+# manifestLength is an unsigned 32-bit integer. A.8.2.2 gives no byte order; we read
+# it big-endian, like the JUMBF box headers (docs/deviations.md, "Endianness").
 LENGTH_STRUCT_FORMAT: Final = ">I"
 
 # =============================================================================
@@ -86,44 +79,38 @@ VS_HIGH_MAX: Final = 0xE01EF
 # DoS protection limits
 # =============================================================================
 #
-# This library parses untrusted text and an untrusted length-prefixed binary
-# structure, and is expected to run on a public, unauthenticated verification
-# surface. A.8's uint32 length permits up to 2^32-1 and specifies no smaller
-# operational resource cap, so the smaller bounds below are ours.
+# This package parses untrusted text and an untrusted length-prefixed structure, and
+# may run on a public verification endpoint. A.8 sets no resource limits, so the
+# bounds below are ours.
 #
-# Scope note: there is deliberately no maximum input length. A body-size cap belongs
-# to the service that accepts the request, not to a codec whose caller has already
-# materialised the string in memory. Bounding what we allocate on the attacker's
-# instruction is our job; refusing large legitimate documents is not.
+# There is no maximum input length. A body-size cap belongs to the service that
+# accepts the request; the caller has already put the string in memory.
 
 MAX_MANIFEST_LENGTH: Final = 1 << 21
-"""Largest accepted ``manifestLength``, 2 MiB.
+"""Largest ``manifestLength`` accepted on read or emitted, 2 MiB.
 
-The limit is checked before a declared payload is accepted. It leaves room for
-certificate chains and embedded assertion data while keeping the accepted manifest
-finite. Python slicing would not allocate the declared length when the bytes are
-absent; this is a payload-policy bound, not a claim about such an allocation and not a
-C2PA limit.
+Package policy, not a C2PA limit. The reader checks it before it accepts a declared
+payload.
 """
 
 MAX_SELECTOR_RUN: Final = MAX_MANIFEST_LENGTH + HEADER_SIZE
-"""Maximum selector code points decoded after one marker candidate.
+"""Maximum selector code points decoded after one U+FEFF.
 
-The locator reads only this prefix of a longer contiguous run, independently of what
-``manifestLength`` claims.
+The locator decodes at most this many from a longer run, whatever ``manifestLength``
+declares.
 """
 
 MAX_CBOR_DEPTH: Final = 32
-"""Maximum CBOR nesting depth accepted by both encoder and decoder.
+"""Maximum CBOR nesting depth, for both encoder and decoder.
 
-A short byte string can otherwise drive recursion through nested arrays, maps or
-tags. The bound applies only to CBOR. JUMBF child boxes are kept as opaque payloads
-and parsed one level at a time, so the JUMBF codec does not recurse.
+Without it a short byte string can drive deep recursion through nested arrays, maps
+or tags. JUMBF needs no such bound: its codec parses one level at a time and does
+not recurse.
 """
 
 MAX_NONSTARTERS: Final = 30
 """Largest NFKD nonstarter sequence accepted for NFC normalization.
 
-UAX #15 D3 defines this as the Stream-Safe Text Format boundary. C2PA requires NFC
-but sets no resource limit for canonical ordering, so this is package policy.
+UAX15-D3 sets this as the Stream-Safe Text Format boundary. C2PA requires NFC but
+sets no limit, so this is package policy.
 """

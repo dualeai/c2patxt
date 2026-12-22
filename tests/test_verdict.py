@@ -26,10 +26,9 @@ def test_states_render_as_bare_wire_strings(state: Provenance) -> None:
 
 @pytest.mark.parametrize("state", list(Provenance))
 def test_a_verdict_is_never_a_boolean(state: Provenance) -> None:
-    """THE misuse-resistance test.
+    """``"CLEAN" if v else "FAKE"`` would render unmarked text as forged.
 
-    `"CLEAN" if v else "FAKE"` is the single most likely line an integrator writes.
-    It must fail loudly for every state, not quietly for some.
+    It must raise for every state, not only for some.
     """
     verdict = Verdict(state=state)
     with pytest.raises(TypeError, match="not a boolean"):
@@ -129,19 +128,24 @@ def test_statuses_are_filed_into_their_specification_buckets() -> None:
 
 
 def test_a_verdict_is_immutable() -> None:
-    """A Verdict a caller can mutate is a bug waiting to be filed against us."""
+    """A caller cannot change a verdict that verification returned."""
     verdict = Verdict(state=Provenance.VALID)
     with pytest.raises(AttributeError):
         verdict.state = Provenance.TRUSTED  # type: ignore[misc]
 
-    # add() returns a copy rather than mutating.
+    # _add returns a copy rather than mutating.
     assert verdict._add(StatusCode.DATA_HASH_MATCH) is not verdict
     assert verdict.codes() == ()
 
 
 def test_there_is_no_fifth_state() -> None:
     """The public validation-state model has exactly the four C2PA outcomes."""
-    assert {state.value for state in Provenance} == {"unmarked", "invalid", "valid", "trusted"}
+    assert {state.name: state.value for state in Provenance} == {
+        "UNMARKED": "unmarked",
+        "INVALID": "invalid",
+        "VALID": "valid",
+        "TRUSTED": "trusted",
+    }
 
 
 def test_the_manifest_and_span_are_absent_exactly_when_the_parse_did_not_get_there() -> None:
@@ -154,7 +158,7 @@ def test_the_manifest_and_span_are_absent_exactly_when_the_parse_did_not_get_the
     corrupt = verify("Doc." + MARKER + bytes_to_selectors(MAGIC + bytes([2]) + b"\x00" * 4))
     assert corrupt.state is Provenance.INVALID
     assert corrupt.manifest is None, "a corrupt wrapper never produced a manifest to inspect"
-    assert corrupt.span is None, "and it has no span either, which 'None when unmarked' did not say"
+    assert corrupt.span is None, "a corrupt wrapper has no valid span"
 
     unmarked = verify("Ordinary prose.")
     assert (unmarked.manifest, unmarked.span) == (None, None)

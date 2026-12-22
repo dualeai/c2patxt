@@ -1,15 +1,14 @@
 """Append a signed C2PA Annex A.8 Content Credential to plain text.
 
-The producer first normalizes the visible text to NFC, then appends the wrapper as a
-suffix. This makes the hard-binding offsets and the bytes hashed by the validator refer
-to the same normalized text.
+The producer normalizes the visible text to NFC, then appends the wrapper. So the
+exclusion offsets and the bytes the validator hashes refer to the same text.
 
-With a fixed signer, disclosure, normalized input and fully resolved
-:class:`EmbedContext`, Ed25519 produces stable signed bytes. Context fields left unset
-generate a new manifest UUID, instance ID or creation time.
+Ed25519 signatures are deterministic, so the same text, signer, disclosure and fully
+pinned :class:`EmbedContext` give the same bytes. An unset context field gets a fresh
+manifest UUID, instance ID or creation time.
 
-``embed`` accepts a :class:`Disclosure` rather than arbitrary assertions, so every
-field this producer emits remains part of its explicit schema.
+``embed`` takes a :class:`Disclosure`, not arbitrary assertions, so it emits only the
+fields this package defines.
 """
 
 from __future__ import annotations
@@ -47,14 +46,12 @@ _UUID_VERSION = 4
 class AlreadyMarkedError(C2paTextError, ValueError):
     """``embed`` was called on text that already carries a wrapper.
 
-    This is a producer policy: appending could introduce an ambiguous second matching
-    wrapper, while replacing would discard another producer's signed claim. Validation
-    rejects multiple wrappers only when more than one matches the declared exclusion.
+    Producer policy: a second wrapper could make the text ambiguous, and replacing the
+    first would discard another producer's signed claim.
 
     Attributes:
-        span: byte range of the wrapper already present. Use :func:`strip` to remove
-            it -- these are BYTE offsets, and slicing a ``str`` with them silently
-            corrupts any non-ASCII document.
+        span: ``(utf8_start, utf8_stop)`` of the first wrapper present. These are BYTE
+            offsets; use :func:`strip` to remove it, not a ``str`` slice.
     """
 
     def __init__(self, utf8_start: int, utf8_stop: int) -> None:
@@ -76,15 +73,13 @@ def _default_when() -> datetime.datetime:
 class EmbedContext:
     """Manifest identity, time and hard-binding choices for :func:`embed`.
 
-    The defaults do the normal thing -- a fresh UUID, a fresh instance ID, the
-    current time -- so ordinary callers never touch this. Pin all three to make context
-    resolution stable; reproducible output also requires the same text, signer and
-    disclosure.
+    The defaults are a fresh UUID, a fresh instance ID and the current time. Pin all
+    three for reproducible output.
     """
 
     manifest_uuid: uuid.UUID | None = None
-    """Identifies THIS manifest (8.1). Fresh per manifest by default. Reusing one
-    across different documents is a correctness error, not merely untidy."""
+    """Identifies this manifest (8.1); must be a version 4 UUID. Fresh by default.
+    Do not reuse one across documents."""
 
     instance_id: str | None = None
     """The claim's required ``instanceID``. Defaults to a fresh ``xmp:iid:`` URN.
@@ -92,23 +87,19 @@ class EmbedContext:
 
     when: datetime.datetime | None = None
     """Claimed creation time, recorded in ``c2pa.created``. Defaults to now, UTC.
-    Pin it only when replaying a known event or building a deterministic fixture. A
-    naive datetime and a UTC offset with sub-minute precision are rejected because
-    neither has an RFC 3339 representation accepted by C2PA ``tdate``."""
+    A naive datetime, or a UTC offset that is not a whole minute, is rejected: RFC
+    3339, which C2PA ``tdate`` uses, cannot write either."""
 
     generator_name: str = "c2patxt"
-    """Value for ``claim_generator_info.name``. Intended to name the software."""
+    """Value for ``claim_generator_info.name``: the software that marks the text."""
 
     generator_version: str | None = None
-    """Optional generator version. Left unset by default -- it is not needed for
-    validation, and pinning a version into signed bytes makes every release produce
-    different output for identical input."""
+    """Optional ``claim_generator_info.version``. Unset by default: validation does not
+    need it, and with it each release would emit different bytes for the same input."""
 
     algorithm: str = DEFAULT_HASH_ALGORITHM
-    """Hash algorithm for the hard binding and hashed assertion references. 13.1
-    permits sha256, sha384 and sha512 and states implementations "shall not support
-    additional algorithms". This does not select the claim-signature algorithm;
-    generation remains Ed25519."""
+    """Hash algorithm for the hard binding and the hashed assertion references: sha256,
+    sha384 or sha512 (13.1). The claim signature stays Ed25519."""
 
     def __post_init__(self) -> None:
         if self.manifest_uuid is not None and (
@@ -156,20 +147,18 @@ def embed(text: str, signer: Signer, disclosure: Disclosure, *, context: EmbedCo
         ``unicodedata.normalize("NFC", text)`` followed by the A.8 wrapper.
 
     Raises:
-        FixpointError: the bounded padding search found no exact wrapper length. A
-            subclass of ``C2paTextError`` and ``RuntimeError``.
-        ValueError: one certificate's validity period does not contain
-            ``EmbedContext.when``.
         AlreadyMarkedError: ``text`` already carries a Content Credential.
-        MarkCorruptError: ``text`` carries something that looks like a wrapper but is
-            malformed. Marking on top of it would bury the damage.
-        TextNormalizationError: ``text`` exceeds the 30-nonstarter normalization
-            resource limit.
+        MarkCorruptError: ``text`` carries a wrapper candidate whose magic matches but
+            whose structure is malformed. Marking on top of it would bury the damage.
+        TextNormalizationError: the NFKD form of ``text`` has more than 30 nonstarters in
+            a row.
         UnencodableTextError: ``text`` holds an unpaired surrogate and cannot be
             encoded as UTF-8.
-        ValueError: the algorithm is not one 13.1 permits, ``context.when`` is
-            naive or has a sub-minute UTC offset, or a supplied context string is
-            outside its CDDL UTF-8 byte bounds.
+        FixpointError: the bounded padding search found no exact wrapper length. A
+            subclass of ``C2paTextError`` and ``RuntimeError``.
+        ValueError: the algorithm is not one 13.1 permits; ``context.when`` is naive,
+            has a sub-minute UTC offset, or falls outside a carried certificate's
+            validity period.
     """
     if context is None:
         context = EmbedContext()
@@ -179,10 +168,8 @@ def embed(text: str, signer: Signer, disclosure: Disclosure, *, context: EmbedCo
 
     manifest_uuid, instance_id, when = context.resolve()
 
-    # Signer checks the static 14.5.1.1 profile at construction. Validity is checked on
-    # every embed against the supplied claimed creation instant; the default is the
-    # current clock, while pinned contexts support deterministic replay. Verification
-    # still judges the mark against its own validation clock under 15.8.
+    # Signer checks the 14.5.1.1 profile when it is built; validity depends on `when`,
+    # so it is checked here. verify() judges validity again at its own time (15.8).
     for index, certificate in enumerate(signer.certificates):
         if certificate.not_valid_before_utc <= when <= certificate.not_valid_after_utc:
             continue
@@ -194,17 +181,15 @@ def embed(text: str, signer: Signer, disclosure: Disclosure, *, context: EmbedCo
         )
         raise ValueError(msg)
 
-    # Checked BEFORE normalization so the reported offsets refer to the caller's own
-    # bytes rather than to a string they never had.
+    # Checked before normalization, so the offsets refer to the caller's own text.
     existing = find_wrappers(text)
     if existing:
         raise AlreadyMarkedError(existing[0].span.utf8_start, existing[0].span.utf8_stop)
 
     normalized = normalize_nfc(text)
     encoded = normalized.encode("utf-8")
-    # The mark is a suffix, so the bytes covered by the hash are exactly the visible
-    # text -- 15.12.1.3.1's "remove the exclusions, then normalize" is a no-op here,
-    # which is the whole reason for forcing suffix placement.
+    # The mark is a suffix, so the hash covers exactly the normalized visible text, and
+    # removing the exclusion then normalizing (15.12.1.3.1) gives back these bytes.
     digest = HASH_ALGORITHMS[context.algorithm](encoded).digest()
     exclusion_start = len(encoded)
 
@@ -235,7 +220,7 @@ def embed(text: str, signer: Signer, disclosure: Disclosure, *, context: EmbedCo
 
         return build
 
-    # The exclusion range names the wrapper, whose length depends on the manifest,
-    # which contains the range. c2patxt._fixpoint performs the bounded search.
+    # The exclusion names the wrapper, whose length depends on the manifest, which
+    # contains the exclusion. _fixpoint resolves the loop.
     wrapper, _ = solve(prepare)
     return normalized + wrapper

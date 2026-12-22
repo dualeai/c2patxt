@@ -37,29 +37,25 @@ def _description() -> bytes:
 
 
 def test_xlbox_of_zero_does_not_hang() -> None:
-    """A 51-byte input made the content loop advance by nothing, forever.
+    """An XLBox of 0 is refused, not read as a zero-length child.
 
-    _read_header returned the raw uint64 XLBox with no floor, so a declared 0 gave
-    child_length == 0 and `pos += child_length` never progressed. SECURITY.md puts
-    CPU exhaustion from adversarial input firmly in scope.
+    A zero-length child would leave the content loop at the same position forever.
+    SECURITY.md puts CPU exhaustion from adversarial input in scope.
     """
     child = struct.pack(">I", 1) + b"free" + struct.pack(">Q", 0)
     data = _box(TBOX_SUPERBOX, _description() + child)
 
-    # The non-termination guard is pyproject.toml's global ``--timeout=30``. The
-    # assertion below owns the semantic result; CPU and memory measurements belong to
-    # the CodSpeed benchmark job.
+    # pyproject.toml's --timeout=30 turns a hang into a failure.
     with pytest.raises(JumbfError, match="XLBox 0 is shorter"):
         parse_superbox(data)
 
 
 def test_a_short_xlbox_cannot_substitute_a_fabricated_box() -> None:
-    """XLBox between 1 and 15 desynchronised the parser.
+    """An XLBox from 1 to 15 is shorter than its own header, and is refused.
 
-    It left payload_offset past the box end, so the content loop resumed INSIDE the
-    XLBox field: the genuine cbor/REAL box vanished and a fabricated box took its
-    place. A caller scanning content for the claim could be handed a different box
-    than the bytes declare.
+    Accepted, it would put the payload offset past the box end, and the content loop
+    would resume inside the XLBox field: the genuine cbor/REAL box would vanish and a
+    fabricated box take its place.
     """
     child = struct.pack(">I", 1) + b"free" + struct.pack(">Q", 8)
     data = _box(TBOX_SUPERBOX, _description() + child + _box(b"cbor", b"REAL"))
@@ -69,13 +65,12 @@ def test_a_short_xlbox_cannot_substitute_a_fabricated_box() -> None:
 
 
 def test_cbor_boolean_key_does_not_collide_with_integer_one() -> None:
-    """`isinstance(True, int)` let CBOR true/false through as a map key.
+    """CBOR ``true`` as a map key stays distinct from integer ``1``.
 
-    The key then collided with integer 1 in the output dict, so a two-entry map
-    decoded to one entry and silently dropped content the signer wrote. For a
-    decoder over signed claim structures that is content substitution, not a
-    formatting nit.
+    In Python ``True == 1``, so a plain dict would merge the two entries and drop
+    content the signer wrote.
     """
+    # a2: map(2); 01 61 61: 1 -> "a"; f5 61 62: true -> "b"
     decoded = loads(bytes.fromhex("a2016161f56162"))
     assert isinstance(decoded, dict)
     decoded_map: CborMap = {key: value for key, value in decoded.items()}
@@ -87,12 +82,10 @@ def test_cbor_boolean_key_does_not_collide_with_integer_one() -> None:
 
 
 def test_a_corrupt_candidate_does_not_hide_a_genuine_wrapper() -> None:
-    """Appending ~22 characters made a valid wrapper unfindable.
+    """A corrupt wrapper after a genuine one does not discard the genuine one.
 
-    parse_wrapper_body raised out of the scan loop, discarding every match already
-    collected. That is the denial of service the module's own hazard-1 rationale
-    rejects, arriving through the parse path instead of the scan path, and it is
-    SECURITY.md's "failure to detect a mark that is present and valid".
+    Otherwise appending a short corrupt wrapper would hide a valid mark: SECURITY.md's
+    "failure to detect a mark that is present and valid".
     """
     genuine = "Genuine document. " + build_wrapper(bytes.fromhex("deadbeef"))
     corrupt_tail = MARKER + bytes_to_selectors(MAGIC + bytes([2]) + b"\x00\x00\x00\x00")
@@ -104,8 +97,6 @@ def test_a_corrupt_candidate_does_not_hide_a_genuine_wrapper() -> None:
 
 def test_a_corrupt_wrapper_alone_still_reports_corruption() -> None:
     """Tolerating a corrupt neighbour must not silence corruption entirely."""
-    from c2patxt.exceptions import MarkCorruptError
-
     corrupt = "Doc." + MARKER + bytes_to_selectors(MAGIC + bytes([2]) + b"\x00\x00\x00\x00")
     with pytest.raises(MarkCorruptError, match="version 2"):
         locate(corrupt)
@@ -120,18 +111,14 @@ def test_a_structural_error_with_no_position_claims_no_position() -> None:
 
 @pytest.mark.parametrize("form", ["NFC", "NFD", "NFKC", "NFKD"])
 def test_no_normalization_form_removes_the_mark(form: Literal["NFC", "NFD", "NFKC", "NFKD"]) -> None:
-    """The gate behind docs/robustness.md's 1.000 in the "mark still found" column.
+    """The offline half of docs/robustness.md's 1.000 in the "Mark still found" column.
 
-    The robustness battery needs the PAN'26 corpus and so cannot run in CI, which is
-    offline by design. This is the part the suite can check on every commit:
-    aggressive normalization on ingest must not remove the carrier characters.
-
-    Asserted on the CODE POINTS rather than by round-tripping a mark, so it holds for
-    every possible payload rather than for the one this test happened to build.
+    The robustness run needs the PAN'26 corpus, so CI cannot run it. Asserted on every
+    carrier code point rather than on one mark, so it holds for every payload.
     """
     import unicodedata
 
-    from c2patxt.constants import MARKER, VS_HIGH_BASE, VS_LOW_BASE
+    from c2patxt.constants import VS_HIGH_BASE, VS_LOW_BASE
 
     codepoints = [ord(MARKER), *range(VS_LOW_BASE, VS_LOW_BASE + 16), *range(VS_HIGH_BASE, VS_HIGH_BASE + 240)]
     for codepoint in codepoints:

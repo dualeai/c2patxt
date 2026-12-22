@@ -64,12 +64,18 @@ def test_description_with_every_field_matches_the_iso_layout() -> None:
         signature=bytes(range(32)),
         private=private,
     )
-    description_payload = (
-        UUID_CBOR + b"\x1f" + b"c2pa.assertions\x00" + (60000).to_bytes(4, "big") + bytes(range(32)) + private
+    # LBox counts the whole box, header included (ISO 19566-5 clause 4.3).
+    expected = bytes.fromhex(
+        "0000006b 6a756d62"  # LBox 107 = 8 + 89 + 10, TBox "jumb"
+        "00000059 6a756d64"  # LBox 89 = 8 + 81, TBox "jumd"
+        "63626f72 00110010 800000aa 00389b71"  # UUID: "cbor" + the 11.1.1 suffix
+        "1f"  # toggles: requestable | label | id | signature | private
+        "63327061 2e617373 65727469 6f6e7300"  # "c2pa.assertions" NUL
+        "0000ea60"  # ID 60000
+        "00010203 04050607 08090a0b 0c0d0e0f 10111213 14151617 18191a1b 1c1d1e1f"  # 32-byte hash
+        "0000000c 63327368 aaaaaaaa"  # private: one 12-byte "c2sh" box
+        "0000000a 63626f72 0102"  # content: LBox 10, TBox "cbor", 2 bytes
     )
-    description_box = struct.pack(">I", 8 + len(description_payload)) + b"jumd" + description_payload
-    content_box = struct.pack(">I", 10) + b"cbor" + b"\x01\x02"
-    expected = struct.pack(">I", 8 + len(description_box) + len(content_box)) + b"jumb" + description_box + content_box
 
     assert _superbox(description) == expected
     parsed, end = parse_superbox(expected)
@@ -89,10 +95,10 @@ def test_a_requestable_box_must_carry_a_label() -> None:
         DescriptionBox(uuid=UUID_CBOR, label=None, requestable=True)
 
 
-@pytest.mark.parametrize("char", ["/", ";", "?", "#", "\x01", "\x7f", "﻿", "￿"])
+@pytest.mark.parametrize("char", ["/", ";", "?", "#", "\x01", "\x7f", "\ufeff", "\uffff"])
 def test_forbidden_label_characters_are_rejected(char: str) -> None:
     """C2PA 11.1.4.1.1 forbids these label code points."""
-    with pytest.raises(ValueError, match=r"not permitted|surrogates"):
+    with pytest.raises(ValueError, match="is not permitted in a JUMBF label"):
         DescriptionBox(uuid=UUID_CBOR, label=f"bad{char}label")
 
 
@@ -108,7 +114,7 @@ def test_xlbox_is_read_when_lbox_is_one() -> None:
     xl = struct.pack(">I", 1) + TBOX_SUPERBOX + struct.pack(">Q", len(body) + 16) + body
 
     parsed, end = parse_superbox(xl)
-    assert parsed.description.label == "x"
+    assert parsed == JumbfBox(description=DescriptionBox(uuid=UUID_CBOR, label="x"), content=((b"cbor", b"\x01\x02"),))
     assert end == len(xl)
 
 
@@ -117,7 +123,7 @@ def test_lbox_zero_means_to_end_of_data() -> None:
     inner = _superbox(DescriptionBox(uuid=UUID_CBOR, label="x"))
     to_end = struct.pack(">I", 0) + TBOX_SUPERBOX + inner[8:]
     parsed, end = parse_superbox(to_end)
-    assert parsed.description.label == "x"
+    assert parsed == JumbfBox(description=DescriptionBox(uuid=UUID_CBOR, label="x"), content=((b"cbor", b"\x01\x02"),))
     assert end == len(to_end)
 
 
@@ -161,21 +167,22 @@ def test_a_non_superbox_at_the_top_level_is_rejected() -> None:
 
 
 @pytest.mark.parametrize(
-    ("data", "pattern"),
+    ("data", "pattern", "pos"),
     [
-        (b"\x00\x00", "truncated box header"),
-        (struct.pack(">I", 1) + TBOX_SUPERBOX + b"\x00", "truncated XLBox"),
-        (struct.pack(">I", 8) + TBOX_SUPERBOX, "truncated box header"),
-        (struct.pack(">I", 999) + TBOX_SUPERBOX + b"\x00" * 4, "only"),
+        (b"\x00\x00", "truncated box header", 0),
+        (struct.pack(">I", 1) + TBOX_SUPERBOX + b"\x00", "truncated XLBox", 8),
+        (struct.pack(">I", 8) + TBOX_SUPERBOX, "truncated box header", 8),
+        (struct.pack(">I", 999) + TBOX_SUPERBOX + b"\x00" * 4, "only", 0),
     ],
 )
-def test_malformed_input_is_rejected_with_an_offset(data: bytes, pattern: str) -> None:
+def test_malformed_input_is_rejected_with_an_offset(data: bytes, pattern: str, pos: int) -> None:
     with pytest.raises(JumbfError, match=pattern) as excinfo:
         parse_superbox(data)
-    assert excinfo.value.pos >= 0
+    assert excinfo.value.pos == pos
 
 
-def test_an_lbox_shorter_than_a_header_is_rejected() -> None:
+def test_a_superbox_with_no_room_for_its_description_is_rejected() -> None:
+    """LBox 8 leaves the superbox an empty body; the jumd header after it is outside."""
     data = struct.pack(">I", 8) + TBOX_SUPERBOX + struct.pack(">I", 9) + TBOX_DESCRIPTION
     with pytest.raises(JumbfError):
         parse_superbox(data)
@@ -230,16 +237,15 @@ def test_multiple_content_boxes_match_the_iso_box_layout() -> None:
         description=DescriptionBox(uuid=uuid, label="c2pa"),
         content=((b"cbor", b"\x01"), (b"json", b"{}"), (b"free", b"\x00\x00")),
     )
-    description_payload = uuid + b"\x03c2pa\x00"
-    description = struct.pack(">I", 8 + len(description_payload)) + b"jumd" + description_payload
-    contents = b"".join(
-        (
-            struct.pack(">I", 9) + b"cbor" + b"\x01",
-            struct.pack(">I", 10) + b"json" + b"{}",
-            struct.pack(">I", 10) + b"free" + b"\x00\x00",
-        )
+    expected = bytes.fromhex(
+        "00000043 6a756d62"  # LBox 67 = 8 + 30 + 9 + 10 + 10, TBox "jumb"
+        "0000001e 6a756d64"  # LBox 30 = 8 + 22, TBox "jumd"
+        "75756964 00110010 800000aa 00389b71"  # UUID: "uuid" + the 11.1.1 suffix
+        "03 63327061 00"  # toggles: requestable | label; "c2pa" NUL
+        "00000009 63626f72 01"  # "cbor", 1 byte
+        "0000000a 6a736f6e 7b7d"  # "json", "{}"
+        "0000000a 66726565 0000"  # "free", 2 bytes
     )
-    expected = struct.pack(">I", 8 + len(description) + len(contents)) + b"jumb" + description + contents
 
     assert serialize_superbox(box) == expected
     parsed, _ = parse_superbox(expected)

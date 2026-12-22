@@ -6,10 +6,9 @@ on:
   pull_request:
     branches: [main, develop]
 
-# Deny by default. A compromised third-party action cannot scrape a broad GITHUB_TOKEN
-# out of runner memory if the token has no scopes to begin with. This is the exact
-# class exploited in the March 2026 TeamPCP campaign, where a mutable action reference
-# on Trivy was used to dump Runner.Worker memory and pivot to PyPI.
+# Deny by default: a compromised action that reads the GITHUB_TOKEN from runner memory
+# (as in the March 2026 TeamPCP campaign) gets no scopes. Each job asks for the scopes
+# it needs.
 permissions: {}
 
 concurrency:

@@ -1,12 +1,11 @@
 # Four ambiguities in Annex A.8
 
-Four ambiguities in C2PA 2.4 Annex A.8 that permit different wire interpretations.
-Each is written here in issue-ready form.
+Four places where C2PA 2.4 Annex A.8 permits different wire interpretations, drafted
+as issues for `c2pa-org/specifications`. All quotations are from 2.4 build `c7e55d5a`.
+How c2patxt resolves each one is in [deviations.md](deviations.md).
 
-**Not yet filed.** Posting public issues on a specification repository is an
-outward-facing act on behalf of Duale AI, so a maintainer must approve it.
-
-Target: `c2pa-org/specifications`. All quotations are from 2.4 build `c7e55d5a`.
+**Not yet filed.** Filing is a public act on behalf of Duale AI, so a maintainer must
+approve it.
 
 ---
 
@@ -27,18 +26,11 @@ Computed from the Unicode Character Database:
 | U+1100 + wrapper + U+1161 | `ea b0 80` | `e1 84 80 e1 85 a1` |
 | `A` + wrapper + U+030A | `c3 85` | `41 cc 8a` |
 
-It is resolvable — A.8.5 delegates to the Validation clause for the normative
-procedure — but the contradictory sentence remains in the reviewed 2.4 build.
+A.8.5 delegates the normative procedure to the Validation clause, so a reader can
+resolve it, but the contradictory sentence remains in the 2.4 build.
 
 **Suggested fix:** delete the sentence from A.8.7.3, or replace it with an explicit
 cross-reference to 15.12.1.3.1.
-
-Related implementation choices and unresolved status-code questions are recorded by
-section title in [deviations.md](deviations.md) and
-[open-questions.md](open-questions.md). Those documents, not numeric issue shorthand,
-are the maintained inventory.
-
-**U+FEFF is not on this list**, because it is Issue 3 below.
 
 ---
 
@@ -47,15 +39,12 @@ are the maintained inventory.
 **Title:** `A.8.2.2 does not state the byte order of magic and manifestLength`
 
 A.8.2.2 declares `unsigned int(64) magic`, `unsigned int(8) version` and
-`unsigned int(32) manifestLength` in ISO-BMFF class syntax with no byte order stated
-anywhere in the clause or its prose.
+`unsigned int(32) manifestLength` in ISO-BMFF class syntax, and neither the clause nor
+its prose states a byte order.
 
-The magic number resolves itself in practice, since a little-endian writer produces a
-visibly wrong `\0TXTAP2C`. **`manifestLength` does not**, and a disagreement there is
-a silent interop failure rather than a visible one.
-
-The ISO BMFF/JUMBF box structures surrounding this field use big-endian fields. The
-local literal A.8 fixture applies that same byte order.
+A little-endian writer produces a visibly wrong magic, `\0TXTAP2C`. **A little-endian
+`manifestLength` is not visible**: it gives only a wrong length. The ISO BMFF and JUMBF
+boxes around this field are big-endian.
 
 **Suggested fix:** add "All multi-byte fields are big-endian." to A.8.2.2.
 
@@ -65,19 +54,21 @@ local literal A.8 fixture applies that same byte order.
 
 **Title:** `A.8 does not say whether the U+FEFF marker is inside the hash exclusion range`
 
-A.8.2.2 defines the wrapper structure beginning at `magic`. A.8.4.2 describes the
-preceding U+FEFF as the detection marker. No clause states whether the `c2pa.hash.data`
+A.8.2.2 defines the wrapper structure beginning at `magic`. A.8.4.2 tells a validator
+to scan for the preceding U+FEFF. No clause states whether the `c2pa.hash.data`
 exclusion covers it.
 
 The two readings differ by exactly 3 UTF-8 bytes. A producer and validator that choose
 differently will report a hash mismatch with no diagnostic that identifies this
-choice. **Suggested fix:** state the required boundary in A.8.5.
+choice.
+
+**Suggested fix:** state the required boundary in A.8.5.
 
 ---
 
-## Issue 4 — Four incompatible statements about multiple wrappers
+## Issue 4 — Five incompatible statements about multiple wrappers
 
-**Title:** `Four clauses give incompatible rules for text containing more than one wrapper`
+**Title:** `Five clauses give incompatible rules for text containing more than one wrapper`
 
 | Clause | Says |
 | --- | --- |
@@ -87,12 +78,12 @@ choice. **Suggested fix:** state the required boundary in A.8.5.
 | 15.5.2.1 | plural manifest stores are all invalid |
 | 15.12.1.3.1 | "If more than one wrapper **matches the exclusions**, reject with `manifest.text.multipleWrappers`" |
 
-The last is materially narrower than the rest: it makes plurality a failure only among
-wrappers that *match the exclusion range*, which permits an attacker to append a second
-wrapper that does not match and have it ignored.
-
-This is a security-relevant ambiguity, not only an editorial one: a permissive
-implementation and a strict one disagree about whether an attacker-appended wrapper
-invalidates a document.
+The last is narrower than the rest: it rejects plurality only among wrappers that
+match the exclusion range. For an appended wrapper that does not match, it selects the
+first wrapper, whose data hash covers the appended bytes, so the text fails as
+`assertion.dataHash.mismatch`
+(`tests/test_verify.py::test_an_appended_wrapper_is_covered_when_only_the_first_exclusion_matches`).
+A validator that follows A.8.2.1 or A.8.7.1 reports `manifest.text.multipleWrappers`
+for the same text. Both reject it, with different codes.
 
 **Suggested fix:** state one rule in A.8.2.1 and have the other clauses reference it.

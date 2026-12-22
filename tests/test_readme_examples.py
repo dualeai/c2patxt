@@ -1,13 +1,9 @@
 """The code in README.md, executed, and the figures it states, measured.
 
-This tests CODE that happens to live in a markdown file, and the few README figures
-that describe what that code produces: the status lists of the quickstart mark and the
-size of a mark. It does not grade prose; links are checked in ``test_doc_references.py``.
-
-`pyproject.toml` sets `readme = "README.md"`, so that file is the entire PyPI long
-description and its quickstart is the first code most readers run. The two failures
-this first caught were a quickstart that called a function defined fifty lines below
-it, and a worked example quoting dates already in the past.
+README.md is also the PyPI page, so its quickstart is the first code most readers run.
+This covers that code and the README figures that describe its output: the status
+lists of the quickstart mark and the size of a mark. It does not grade prose; links are
+checked in ``test_doc_references.py``.
 """
 
 from __future__ import annotations

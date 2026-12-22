@@ -1,21 +1,18 @@
-"""Resolve the A.8 exclusion-length circularity with unprotected COSE padding.
+"""Find a wrapper whose declared exclusion length equals its own UTF-8 length.
 
-The data-hash exclusion names the wrapper's UTF-8 byte range, while the wrapper
-contains that same exclusion length. A.8 maps each manifest byte to a variation
-selector costing either three or four UTF-8 bytes, so manifest byte length alone does
-not determine the exclusion length.
+The data-hash exclusion names the wrapper's UTF-8 byte range, and the wrapper contains
+that exclusion. A.8 maps each manifest byte to a selector of three or four UTF-8
+bytes, so the manifest's byte length does not fix the exclusion length.
 
-For each declared target, the caller prepares the assertions and signs the claim once.
-This module then changes only the zero-filled ``pad`` in the COSE unprotected map,
-which RFC 9052 excludes from ``Sig_structure``. C2PA 10.4.2 defines that header and
-10.4.4 applies the same signature property when shrinking preallocated padding. This
-producer grows the field during its bounded search. If one declared length is not
-reached, the next signed candidate is tried.
+For each candidate length the caller signs the claim once. This module then changes
+only the zero-filled ``pad`` in the COSE unprotected map, which RFC 9052 leaves out of
+``Sig_structure``, so the signature stays valid. C2PA 10.4.2 defines ``pad`` and 10.4.4
+shrinks it after signing; this producer grows it instead (docs/deviations.md,
+"Size-control padding").
 
-Changing the target still changes signed claim bytes, so a small ascending target
-search remains necessary. Padding trials within one target do not rebuild the claim or
-re-sign it. The normal pass prepares at most 33 candidates including its probe; the
-bounded search raises rather than looping.
+A new candidate length changes the signed claim, so it costs a new signature. ``solve``
+prepares at most 33 candidates, one probe and 32 lengths, then raises
+``FixpointError``.
 """
 
 from __future__ import annotations
@@ -24,10 +21,8 @@ from collections.abc import Callable
 
 from c2patxt.exceptions import C2paTextError
 
-# Room for the exclusion integer to widen and for a short zero-filled pad. The target
-# itself is searched, so this is a tuning offset rather than a reachability claim.
-# Twelve is the selected wire-size/signing-work trade-off; failure remains explicit
-# and bounded for an input with no hit.
+# Room for the exclusion integer to widen and for a short pad. A tuning value: it
+# trades wrapper size against signing work, and the search still tries 32 lengths.
 _SLACK = 12
 
 # Declared wrapper lengths tried in ascending order.
@@ -87,7 +82,6 @@ def solve(prepare: _PrepareBuilder) -> tuple[str, int]:
     probe = prepare(0)
     base = _utf8_length(probe(0)) + _SLACK
 
-    # The common path uses only the required unprotected `pad` field.
     for target in range(base, base + _MAX_TARGETS):
         wrapper = _try_padding(prepare(target), target)
         if wrapper is not None:

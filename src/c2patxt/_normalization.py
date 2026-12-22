@@ -12,13 +12,12 @@ _NON_ASCII_RUN = re.compile(r"[^\x00-\x7f]+")
 
 
 def normalize_nfc(text: str) -> str:
-    """Return NFC text after enforcing UAX #15's Stream-Safe input bound.
+    """Return ``text`` in NFC, refusing more than 30 nonstarters in a row.
 
-    C2PA requires NFC for text hard bindings. Unicode allows arbitrarily long
-    nonstarter sequences and defines 30 NFKD nonstarters as the Stream-Safe Text
-    Format boundary (UAX15-D3). This implementation rejects a longer sequence instead
-    of applying UAX15-D4's CGJ insertion, because that insertion can make the result no
-    longer canonically equivalent to the caller's text.
+    C2PA requires NFC for the text hard binding. UAX15-D3 sets 30 NFKD nonstarters as
+    the Stream-Safe Text Format boundary. A longer run raises
+    ``TextNormalizationError`` rather than taking UAX15-D4's CGJ insertion, because UAX
+    #15 says the result of that insertion is not canonically equivalent to the input.
     """
     if text.isascii():
         return text

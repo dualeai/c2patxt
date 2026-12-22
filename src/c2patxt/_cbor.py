@@ -5,34 +5,22 @@ C2PA mandates this twice, normatively: 10.1 for the claim ("a CBOR payload, whic
 shall comply with the Core Deterministic Encoding Requirements of CBOR (see RFC 8949,
 clause 4.2.1)") and 18.1 for all standard assertions.
 
-SCOPE
------
-THE WRITER AND THE READER HAVE DIFFERENT SCOPES, deliberately.
+The writer and the reader have different scopes, on purpose.
 
-``dumps`` is small: major types 0-5, the three simple values C2PA uses, and two tags,
-0 (``tdate``, 6.9) and 18 (``COSE_Sign1``). No floats -- nothing this package emits
-needs one, and 4.2.1's shortest-float rule is easy to get subtly wrong, so it is better
-absent than half-implemented. What we emit is a wire commitment, so this stays narrow.
+``dumps`` is narrow because what we emit is a wire commitment: major types 0-5, the
+three simple values C2PA uses, and two tags, 0 (``tdate``, 6.9) and 18
+(``COSE_Sign1``). No floats: nothing this package emits needs one, and 4.2.1's
+shortest-float rule is easy to get wrong. Tags 25 and 256 (string references) are
+refused on write only, by that two-tag allowlist: our scope, not a 4.2.1 rule.
 
-``loads`` defaults to deterministic CBOR. Its well-formed-input mode carries any tag
-as ``Tagged``, retains every CBOR key type, decodes floats, and carries unassigned
-simple values as ``SimpleValue``. C2PA 15.6.2 and 15.10.3.1 reject content that is not
-well-formed CBOR; they do not impose the producer's deterministic subset. Duplicate
-map keys remain an RFC 8949 validity failure. RFC 9052 section 9 likewise applies its
-encoding restrictions to ``Sig_structure``, not the transported ``COSE_Sign1`` or its
-header maps.
-
-READ-SIDE REJECTION RULES
--------------------------
-
-- In deterministic mode, indefinite lengths, non-shortest arguments, non-shortest
-  FLOATS, a NaN encoded as anything but ``f97e00``, and out-of-order map keys are
-  refused because RFC 8949 4.2.1 and 4.2.2 forbid them. Duplicate keys are refused in
-  both modes.
-- Tags 25/256 (string references) are refused BY US on the write side only, as a
-  consequence of the two-tag allowlist in ``dumps``. That is our scope decision, not the
-  specification's -- calling it "forbidden by deterministic encoding" would credit
-  4.2.1 with a restriction it does not impose.
+``loads`` has two modes. Both carry any tag as ``Tagged``, keep every CBOR key type,
+decode floats, carry unassigned simple values as ``SimpleValue``, and reject duplicate
+map keys, which RFC 8949 calls invalid. Deterministic mode, the default, also rejects
+what 4.2.1 forbids (indefinite lengths, non-shortest arguments and floats, out-of-order
+map keys) and any NaN other than ``f97e00``, the single NaN 4.2.2 suggests. Claims,
+assertions and COSE messages are read in the other mode: C2PA 15.6.2 and 15.10.3.1
+reject only CBOR that is not well-formed, and RFC 9052 section 9 restricts the encoding
+of ``Sig_structure``, not of the transported ``COSE_Sign1``.
 """
 
 from __future__ import annotations
@@ -83,8 +71,7 @@ writes ``0("2023-02-11T09:00:00Z")``. An untagged text string is a different CBO
 value and does not satisfy the CDDL.
 """
 
-#: Tags emitted by this producer. The reader can retain any integer tag; deterministic
-#: encoding does not itself restrict which tags may be encoded.
+#: The only tags ``dumps`` accepts. ``loads`` accepts any tag.
 _ALLOWED_TAGS = frozenset({TAG_DATETIME, TAG_COSE_SIGN1})
 
 _MAX_UINT64 = (1 << 64) - 1
@@ -127,9 +114,8 @@ class MapKey:
 class Tagged:
     """A CBOR tagged value.
 
-    ``loads`` produces one for ANY tag: recognising a tag and accepting its bytes are
-    different questions, and only the second is the decoder's. ``dumps`` accepts only
-    :data:`_ALLOWED_TAGS`, because what we EMIT is a wire commitment.
+    ``loads`` produces one for any tag; checking what a tag means is the caller's job.
+    ``dumps`` accepts only :data:`_ALLOWED_TAGS`.
     """
 
     tag: int
@@ -178,9 +164,8 @@ def _map_key_identity(value: CborValue) -> Hashable:
 class CborDecodeError(ValueError):
     """Input violates the selected CBOR decoding mode.
 
-    Deriving from ``ValueError`` rather than this package's own root: this is a
-    parsing fault in a self-contained codec, and callers reasonably expect
-    ``except ValueError``. The C2PA-facing layers translate it into a status code.
+    A plain ``ValueError``, not a ``C2paTextError``: this codec knows nothing of C2PA.
+    The C2PA layers translate it into a status code.
 
     Attributes:
         pos: byte offset at which decoding stopped.
@@ -273,10 +258,9 @@ def _encode(value: object, depth: int) -> bytes:
 
 
 def _encode_map(pairs: list[tuple[object, object]], depth: int) -> bytes:
-    """Encode a map with keys sorted BYTEWISE on their encoded form (4.2.1).
+    """Encode a map with keys sorted bytewise on their encoded form (4.2.1).
 
-    Not length-first. That is the whole reason this module exists rather than a call
-    to ``cbor2.dumps(..., canonical=True)``.
+    Not length-first, which is what ``cbor2``'s ``canonical=True`` gives (4.2.3).
     """
     encoded_pairs = [(_encode(key, depth + 1), _encode(item, depth + 1)) for key, item in pairs]
     encoded_pairs.sort(key=lambda pair: pair[0])
@@ -428,17 +412,12 @@ class _Decoder:
             return [self.decode(depth + 1) for _ in range(argument)]
         if major == _MT_MAP:
             return self._map(argument, depth)
-        # major == _MT_TAG. RFC 8949 Appendix C permits any integer tag over a
-        # well-formed item. Position-specific C2PA validation happens after decoding;
-        # ``dumps`` remains limited to the producer's tag allowlist.
+        # major == _MT_TAG. Any tag over a well-formed item is well-formed (RFC 8949
+        # Appendix C). A caller that needs a given tag checks it, as _cose does for 18.
         return Tagged(argument, self.decode(depth + 1))
 
     def _simple(self, info: int, start: int) -> SimpleValue | bool | float | None:
-        """Decode major type 7 simple values and all three RFC 8949 float widths.
-
-        Each float consumes a fixed 2, 4, or 8 bytes through ``_take``. The producer
-        still refuses floats.
-        """
+        """Decode major type 7: simple values and the three float widths."""
         if _SIMPLE_FALSE <= info <= _SIMPLE_NULL:
             return (False, True, None)[info - _SIMPLE_FALSE]
         if info < _SIMPLE_FALSE:
@@ -457,30 +436,21 @@ class _Decoder:
         raise CborDecodeError(f"unsupported simple value {info}", start)
 
     def _float(self, info: int, start: int) -> float:
-        """Decode a float, enforcing 4.2.1 only in deterministic mode.
+        """Decode a float; in deterministic mode, also require its shortest form.
 
-        Strict decoding remains the producer-side wire assertion: for example,
-        ``fb3ff0000000000000`` is 1.0 where 4.2.1 requires ``f93c00``. Validation
-        paths that require only well-formed CBOR retain the value instead.
-
-        4.2.1 requires "the shortest form that preserves the value". Re-encoding at
-        narrower widths determines whether the supplied width was necessary.
-
-        4.2.2 pins NaN to ``f97e00`` exactly, which is why NaN is compared on BITS
-        rather than by value: every NaN payload is ``!= itself`` and ``== nan`` is
-        never true, so a value comparison would wave all of them through.
+        For example, ``fb3ff0000000000000`` is 1.0 where 4.2.1 requires ``f93c00``.
         """
         width = {_AI_2BYTE: 2, _AI_4BYTE: 4, _AI_8BYTE: 8}[info]
         code = {2: ">e", 4: ">f", 8: ">d"}[width]
         raw = self._take(width)
         value = struct.unpack(code, raw)[0]
 
-        # 4.2.2 pins NaN to exactly f97e00. Checked FIRST and on the bits, because
-        # every NaN is unequal to itself and to every other NaN, so the width
-        # comparison below cannot identify one.
         if not self.deterministic:
             return value
 
+        # 4.2.2 asks a protocol to pick one NaN, "typically 0xf97e00"; we require it.
+        # Compared on the bytes: a NaN is unequal to every value, itself included, so
+        # the width test below cannot judge one.
         if math.isnan(value):
             if raw != b"\x7e\x00":
                 msg = "NaN must be encoded as f97e00 (RFC 8949 4.2.2)"
@@ -488,18 +458,15 @@ class _Decoder:
             return value
 
         # 4.2.1: "the shortest form that preserves the value". If a narrower width
-        # round-trips to the same value, this encoding was not the shortest and no
-        # conforming producer emitted it.
+        # round-trips to the same value, this encoding was not the shortest.
         for narrower, narrow_code in ((2, ">e"), (4, ">f")):
             if narrower >= width:
                 break
             try:
                 repacked = struct.pack(narrow_code, value)
             except (OverflowError, ValueError):
-                # A value the narrower format cannot hold is trivially not expressible
-                # in it, so that narrower width cannot preserve the value. `>e`
-                # overflows above 65504; this is an expected part of probing widths,
-                # not malformed CBOR and not an exception that may escape verification.
+                # The narrower format cannot hold this value (`>e` overflows above
+                # 65504), so it cannot preserve it.
                 continue
             if struct.unpack(narrow_code, repacked)[0] == value:
                 msg = f"float is not in shortest form: {width} bytes where {narrower} preserves the value"
@@ -542,17 +509,15 @@ class _Decoder:
 
 
 def loads(data: bytes, *, deterministic: bool = True) -> CborValue:
-    """Parse CBOR, requiring deterministic encoding unless explicitly disabled.
+    """Parse CBOR, requiring deterministic encoding unless ``deterministic=False``.
 
-    Deterministic mode additionally rejects indefinite-length items, non-shortest-form
-    integers, lengths and floats, a NaN encoded as anything but ``f97e00`` (4.2.2),
-    and out-of-order map keys. Both modes reject duplicate keys, reserved additional
-    information, malformed input, and trailing bytes.
+    Deterministic mode also rejects indefinite-length items, non-shortest integers,
+    lengths and floats, any NaN other than ``f97e00``, and out-of-order map keys.
+    Both modes reject duplicate keys, reserved additional information, nesting deeper
+    than :data:`MAX_CBOR_DEPTH`, malformed input and trailing bytes.
 
-    ACCEPTS any tag, carried as :class:`Tagged`, floats, and simple values carried as
-    :class:`SimpleValue` when Python has no native equivalent. What is rejected is
-    what 4.2.1 forbids, not what we happen not to emit; ``dumps`` is the narrow one,
-    and deliberately.
+    Both modes accept any tag, as :class:`Tagged`, floats, and simple values with no
+    Python equivalent, as :class:`SimpleValue`.
 
     Raises:
         CborDecodeError: on any of the above.

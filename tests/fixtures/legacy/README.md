@@ -1,10 +1,10 @@
 # Legacy producer fixture
 
 `v0.1.2-manifest-store.b64` holds, in base64, the manifest store that c2patxt emitted
-at release tag `v0.1.2` (commit `7a87f2ffc7004800647858708470c9767dd4091e`). A manifest
-store is the container that holds the manifest; a mark carries it after its header, and
-`extract` returns it as a `ManifestStore`. The fixture checks c2patxt against its own
-earlier output, not against other implementations.
+at release tag `v0.1.2` (commit `7a87f2ffc7004800647858708470c9767dd4091e`). A mark
+carries the manifest store after its header, and `extract` returns it as a
+`ManifestStore`. The fixture checks c2patxt against its own earlier output, not
+against other implementations.
 
 `tests/test_vector_file.py::test_the_previous_major_wire_still_verifies` uses it to
 check one rule: text marked by c2patxt v0.1.2 keeps verifying as `VALID`. The test

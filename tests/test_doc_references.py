@@ -20,8 +20,7 @@ README = ROOT / "README.md"
 #: NormalizationTest.txt is the format our own vector file is modelled on.
 _NOT_OURS = frozenset({"NormalizationTest.txt"})
 
-#: Every Markdown document tracked in the repository. Package contents are owned by
-#: setuptools and the release workflow, as in hpke-http; this is not an sdist inventory.
+#: Every Markdown document in the checkout, outside hidden and build directories.
 DOCUMENTS = sorted(
     path
     for path in ROOT.rglob("*.md")
@@ -41,15 +40,10 @@ _REPO_PATH = re.compile(
     r"\.(?:py|md|txt|json|toml|yml|cbor|edn|pem))(?:\:\:([A-Za-z_][A-Za-z0-9_]*))?`"
 )
 
-#: A bare filename or glob, resolved against the document's OWN directory.
-#:
-#: This covers provenance references such as `mt7.cbor` and `sign1-*`, which the
-#: repository-qualified pattern above does not match.
-#:
-#: Applied only under tests/vectors/, where a bare name means a file beside the
-#: provenance or vector document. Shipped docs use repository-qualified paths.
-#: Restricted to data extensions and globs without a slash, so a media type like
-#: `text/*` and a clause like `A.8.7.3` are not mistaken for files.
+#: A bare filename or glob, such as `mt7.cbor` or `sign1-*`, resolved against the
+#: document's own directory. Applied only under tests/vectors/; other docs use
+#: repository-qualified paths. Restricted to data extensions and globs without a slash,
+#: so a media type like `text/*` and a clause like `A.8.7.3` are not mistaken for files.
 _LOCAL_FILE = re.compile(r"`([A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:cbor|edn|json|pem|txt))`")
 _LOCAL_GLOB = re.compile(r"`([A-Za-z0-9_][A-Za-z0-9_-]*\*[A-Za-z0-9_.-]*)`")
 
@@ -108,7 +102,7 @@ def test_every_relative_link_resolves(document: pathlib.Path) -> None:
 
 @pytest.mark.parametrize("document", DOCUMENTS, ids=_document_ids())
 def test_every_backticked_repository_path_exists(document: pathlib.Path) -> None:
-    """The half that catches a provenance file naming a vector that is not there."""
+    """A backticked path names a file that exists, and ``path::name`` a top-level symbol in it."""
     text = document.read_text("utf-8")
     missing: list[str] = []
     for name, symbol in _REPO_PATH.findall(text):

@@ -1,28 +1,20 @@
 """
 Wrapper detection (C2PA 2.4 A.8.4.2, 15.5.2.5).
 
-Scanning, and the one rewrite that follows from it. No keys, no hashing, no manifest
-parsing -- but ``strip`` REMOVES a located wrapper and returns new text, so this module
-is not read-only. It is here because removal is exactly "locate, then delete that
-span", and putting it elsewhere would mean a second implementation of the span rules.
+Scanning, and ``strip``, which removes what the scan finds: removal is "locate, then
+delete that span", so it shares the span rules. No keys, no hashing, no manifest
+parsing.
 
-A note on the byte frame, because it is the easiest thing here to get subtly wrong.
-Offsets returned by this module index the **as-stored** UTF-8 encoding of the text
-handed to us, not an NFC-normalized re-encoding. That is the frame 15.12.1.3.1
-operates in: step 5 removes the wrapper bytes *according to the exclusion range*,
-and only step 6 normalizes what remains. An exclusion range therefore indexes the
-text before normalization.
+Offsets index the **as-stored** UTF-8 encoding of the text, not its NFC form. That is
+the frame of 15.12.1.3.1: step 5 removes the wrapper bytes according to the exclusion
+range, and only step 6 normalizes what remains.
 
-A.8.7.3 says the opposite -- "perform normalization before calculating offsets" --
-and the two disagree whenever the stored text is not already NFC. For
-``"cafe" + U+0301`` followed by a wrapper, the wrapper starts at byte 6 as stored
-but byte 5 in NFC. A.8.5 delegates normativity to the Validation clause explicitly
-("refer to the Validation clause for the normative procedure"), so 15.12.1.3.1
-controls this implementation. The contradiction is recorded in the deviations
-document.
-
-Our own encoder normalizes before appending, so for text this package produced the
-two frames coincide. The divergence only reaches us via foreign input.
+A.8.7.3 says the opposite, "perform normalization before calculating offsets", and the
+two differ when the stored text is not NFC: for ``"cafe" + U+0301`` and a wrapper, the
+wrapper starts at byte 6 as stored but byte 5 in NFC. A.8.5 refers to the Validation
+clause "for the normative procedure", so we follow 15.12.1.3.1 (docs/deviations.md,
+"Hash ordering"). ``embed`` normalizes before it appends, so for its own output the
+two frames are the same.
 """
 
 from __future__ import annotations
@@ -48,17 +40,15 @@ from c2patxt.exceptions import MarkCorruptError, UnencodableTextError
 class Span:
     """A byte range in the as-stored UTF-8 encoding of the text.
 
-    These are BYTE offsets, not string indices. A.8.7.3 is explicit: "work with byte
-    offsets, not character offsets". Slicing a ``str`` with them will silently
-    produce the wrong result for any non-ASCII text -- for ``"cafe" + U+0301`` plus a
-    wrapper, the wrapper begins at code point 5 but byte 6.
+    These are BYTE offsets, not string indices. A.8.7.3: "work with byte offsets, not
+    character offsets". Slicing a ``str`` with them gives the wrong result for
+    non-ASCII text: for ``"cafe" + U+0301`` and a wrapper, the wrapper begins at code
+    point 5 but byte 6.
 
-    This is also the range written to the ``exclusions`` field of the
-    ``c2pa.hash.data`` assertion, and it INCLUDES the U+FEFF marker. Whether the
-    marker falls inside the exclusion is undefined in A.8 -- A.8.2.2 does not make it
-    part of the wrapper structure while A.8.4.1 says the wrapper is "prefixed with"
-    it. This implementation includes it consistently in producer and validator paths;
-    a different boundary changes the digest by three UTF-8 bytes.
+    This is also the range in the ``c2pa.hash.data`` ``exclusions``, and it INCLUDES
+    the U+FEFF. A.8 does not say whether it should: A.8.2.2 leaves U+FEFF out of the
+    wrapper structure, while A.8.4.1 says the wrapper is "prefixed with" it. Producer
+    and validator both include it (docs/deviations.md).
     """
 
     utf8_start: int
@@ -81,10 +71,8 @@ class WrapperMatch:
     payload: bytes
 
 
-#: The two A.8.3.1 blocks as a character class, bounded by ``MAX_SELECTOR_RUN`` in the
-#: pattern itself rather than by a Python counter -- the bound is what stops a long run
-#: of selectors carrying no valid header from making us walk an arbitrarily long span,
-#: so it has to survive the move into the regex engine.
+#: The two A.8.3.1 blocks as a character class. The ``MAX_SELECTOR_RUN`` bound is in
+#: the pattern, so a long run of selectors costs at most that many steps.
 _RUN = re.compile(
     f"[\\U{VS_LOW_BASE:08X}-\\U{VS_LOW_MAX:08X}\\U{VS_HIGH_BASE:08X}-\\U{VS_HIGH_MAX:08X}]{{0,{MAX_SELECTOR_RUN}}}"
 )
@@ -102,12 +90,9 @@ _DECODE_TABLE = {
 def _decode_run(text: str, start: int) -> tuple[bytes, int]:
     """Decode the contiguous selector run beginning at ``start``.
 
-    Returns the decoded bytes and the index one past the run. Bounded by
-    ``MAX_SELECTOR_RUN`` so a long run of selectors carrying no valid header cannot
-    make us walk an arbitrarily long span.
-
-    The regular expression and translation table keep the scan in native string
-    operations. Latin-1 maps code point N back to byte N for all 256 selector values.
+    Returns the decoded bytes, at most ``MAX_SELECTOR_RUN`` of them, and the index one
+    past the part decoded. The regex and translation table keep the scan in C; Latin-1
+    maps code point N back to byte N.
     """
     run = _RUN.match(text, start)
     assert run is not None  # noqa: S101 -- _RUN accepts empty at every valid start.
@@ -117,9 +102,9 @@ def _decode_run(text: str, start: int) -> tuple[bytes, int]:
 def require_encodable(text: str) -> int:
     """Return the UTF-8 length, rejecting text UTF-8 cannot represent.
 
-    Called at every public entry point. The single encode attempt turns a codec error
-    raised from deeper in the scan into one documented exception naming the offending
-    index.
+    Every public function reaches this through ``_scan_wrappers`` before it scans, so
+    a lone surrogate raises ``UnencodableTextError`` with its index instead of a
+    ``UnicodeEncodeError`` from inside the scan.
     """
     try:
         return len(text.encode("utf-8"))
@@ -128,12 +113,10 @@ def require_encodable(text: str) -> int:
 
 
 def _scan_wrappers(text: str) -> tuple[list[WrapperMatch], MarkCorruptError | None]:
-    """Return valid wrappers and the first structurally corrupt candidate.
+    """Return the valid wrappers and the first corrupt candidate, if any.
 
-    Detection callers keep a genuine wrapper usable when a corrupt decoy appears
-    elsewhere in the document. Destructive callers also need the remembered error:
-    they cannot remove a candidate whose extent is unknown. Keeping both results here
-    lets each public operation apply its own policy without implementing the scan twice.
+    Detection ignores a corrupt decoy when a valid wrapper exists. ``strip`` raises on
+    it, because it cannot remove a candidate whose extent is unknown.
     """
     document_length = require_encodable(text)
 
@@ -193,19 +176,16 @@ def find_wrappers(text: str) -> list[WrapperMatch]:
     Implements A.8.4.2: scan for U+FEFF; for each, decode the following contiguous
     variation-selector run; if its first eight bytes are the magic, parse the rest.
 
-    Four hazards A.8.4.2 does not address, all handled here:
+    Four cases A.8.4.2 leaves open:
 
-    1. A candidate whose magic does not match is NOT an error. Scanning simply
-       continues. Inventing a failure code here would hand a denial of service to
-       anyone able to append a garbage selector run to a document -- they could
-       invalidate a genuine wrapper elsewhere in the same text.
-    2. A leading UTF-8 byte-order mark IS a U+FEFF and is scanned as a candidate. It
-       is rejected on the magic check like any other non-match, with no special case.
-    3. Fewer than eight selectors after a marker is undefined in A.8. Treated as
-       "not a wrapper", consistent with (1).
-    4. A wrapper ends at ``HEADER_SIZE + manifestLength`` decoded bytes, never at the
-       end of the contiguous run. Variation selectors the author wrote immediately
-       after a wrapper are not part of it.
+    1. A candidate whose magic does not match is not an error; the scan goes on.
+       Otherwise anyone who can add a selector run to a document could invalidate a
+       genuine wrapper elsewhere in it.
+    2. A leading byte-order mark is a U+FEFF. The magic check rejects it, with no
+       special case.
+    3. Fewer than eight selectors after a U+FEFF: not a wrapper, as in (1).
+    4. A wrapper ends at ``HEADER_SIZE + manifestLength`` decoded bytes, not at the
+       end of the run. Selectors the author wrote right after it are not part of it.
 
     Raises:
         MarkCorruptError: when a candidate's magic matches but its structure is
@@ -221,32 +201,30 @@ def find_wrappers(text: str) -> list[WrapperMatch]:
 def locate(text: str) -> Span | None:
     """Return the byte span of the wrapper in ``text``, or ``None`` if unmarked.
 
-    Offsets are byte offsets into the as-stored UTF-8 encoding; see the module
-    docstring for why that frame and not NFC.
+    Offsets are byte offsets into the as-stored UTF-8 encoding; the module docstring
+    says why that frame and not NFC.
 
     Raises:
-        MarkCorruptError: a wrapper's magic matched but its structure is malformed.
+        MarkCorruptError: a candidate's magic matched but its structure is malformed,
+            and no valid wrapper is present.
+        UnencodableTextError: ``text`` cannot be encoded as UTF-8.
     """
     matches = find_wrappers(text)
     if not matches:
         return None
-    # More than one wrapper is a validation-layer concern reported as
-    # manifest.text.multipleWrappers, not a location failure. locate() answers
-    # "where is the mark", and the first one is the answer to that question.
+    # Several wrappers are for verify() to judge (manifest.text.multipleWrappers);
+    # locate() returns the first.
     return matches[0].span
 
 
 def strip(text: str) -> str:
     """Return ``text`` with every Content Credential removed.
 
-    :class:`Span` uses UTF-8 byte offsets, so removal encodes, splices, and decodes
-    rather than slicing Python character indexes. This avoids leaving part of a
-    selector run in non-ASCII text.
+    :class:`Span` holds UTF-8 byte offsets, so removal splices the encoded bytes, not
+    the ``str``.
 
-    Unmarked text is returned unchanged. All wrappers are removed, not just the
-    first: a document carrying several is already invalid, and leaving one behind
-    would produce text that still fails to verify for a reason the caller thought
-    they had fixed.
+    Unmarked text is returned unchanged. Every wrapper is removed, not only the first:
+    leaving one would give text the caller thinks is clean.
 
     Raises:
         MarkCorruptError: a wrapper's magic matched but its structure is malformed.

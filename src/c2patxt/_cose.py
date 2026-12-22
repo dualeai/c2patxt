@@ -1,14 +1,14 @@
 """
 ``COSE_Sign1`` signing and verification, as narrowed by C2PA 2.4 clause 13.2.
 
-C2PA fixes the required detached structure and headers implemented here, so this
-module remains narrower than a general COSE implementation:
+C2PA fixes the structure and headers, so this module is narrower than a general COSE
+implementation:
 
 * ``Sig_structure = ["Signature1", body_protected, external_aad, payload]``
 * ``external_aad`` **shall be a zero-length bstr**; external authenticated data
   shall not be used (13.2.3).
-* the payload is **detached**, encoded as ``nil`` (``0xf6``), never as a zero-length
-  byte string -- 13.2.2 warns about that explicitly (10.3.2.4).
+* the payload is **detached** (10.3.2.4): ``nil``, ``0xf6`` (13.2.2), never a
+  zero-length byte string (13.2.3).
 * ``alg`` is integer label **1** in the PROTECTED bucket; the string ``"alg"`` is
   never used.
 * generators put ``x5chain`` at integer label **33** in the protected bucket;
@@ -16,8 +16,7 @@ module remains narrower than a general COSE implementation:
 * exactly ONE identity credential across protected and unprotected (14.2); zero or
   two is a reject.
 
-The ``Sig_structure`` byte layout follows RFC 9052 section 4.4 under the C2PA
-restrictions above.
+The ``Sig_structure`` layout is RFC 9052 section 4.4.
 """
 
 from __future__ import annotations
@@ -220,10 +219,10 @@ def sig_structure(protected: bytes, payload: bytes) -> bytes:
 
 
 def _protected_header(signer: Signer) -> bytes:
-    """Serialize the protected bucket: ``alg`` and ``x5chain``, both required here.
+    """Serialize the protected bucket: ``alg`` and ``x5chain``.
 
-    Both live in the protected bucket, so both are covered by the signature. C2PA
-    14.5 requires claim generators to always place ``x5chain`` there.
+    Both are covered by the signature. C2PA 14.5 requires claim generators to put
+    ``x5chain`` here.
     """
     chain = signer.x5chain()
     # RFC 9360: a single certificate may be a bare bstr; an array otherwise.
@@ -247,10 +246,10 @@ def _serialize_signed_claim(  # pyright: ignore[reportUnusedFunction] -- importe
     *,
     pad: int = 0,
 ) -> bytes:
-    """Serialize a signed claim with zero-filled unprotected COSE padding.
+    """Serialize a signed claim with a zero-filled unprotected ``pad`` (C2PA 10.4.2).
 
-    C2PA 10.4.2 names the string ``pad`` header. RFC 9052 excludes the unprotected
-    bucket from ``Sig_structure``, so changing this field does not alter the signature.
+    RFC 9052 leaves the unprotected bucket out of ``Sig_structure``, so ``pad`` can
+    change without changing the signature.
     """
     if pad < 0:
         msg = "COSE padding lengths must be non-negative"
@@ -295,7 +294,7 @@ def parse(message: bytes) -> CoseSign1:
         msg = "the unprotected header must be a map"
         raise CoseStructureError(msg)
     if payload is not None:
-        # 13.2.2 is explicit that a zero-length bstr does NOT mean detached content.
+        # 13.2.3: a zero-length bstr "cannot be used to indicate detached content".
         msg = "the payload must be detached, encoded as nil"
         raise CoseStructureError(msg)
     if not isinstance(signature, bytes):
@@ -345,8 +344,8 @@ def _check_single_credential(message: CoseSign1) -> None:
     shall be rejected." C2PA 14.5 narrows the cross-bucket case: only the same label
     in both buckets is duplicated; integer 33 globally supersedes the string label.
     """
-    # Parse the RFC 9360 value shape while locating it, before a caller can use the
-    # cached credential tuple for signature or profile validation.
+    # x5chain() also checks the RFC 9360 value shape. Cache the result for the
+    # signature and profile checks.
     object.__setattr__(message, "_certificates", message.x5chain())
 
 
@@ -369,7 +368,7 @@ def _verify_signature(  # pyright: ignore[reportUnusedFunction] -- imported by _
     public_key: CertificatePublicKeyTypes,
     algorithm: int,
 ) -> None:
-    """Verify every signature algorithm C2PA 2.4 requires consumers to support."""
+    """Verify a signature made with any algorithm in ``_ALGORITHM_NAMES`` (13.2.1)."""
     to_be_signed = sig_structure(message.protected, claim_bytes)
 
     try:

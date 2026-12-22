@@ -1,7 +1,7 @@
 # pyright: reportPrivateUsage=false
-# Verdict._add and Verdict._add_many are the verdict builders, kept private so the
-# public result type carries no mutator a caller could use to assemble a verdict
-# verification never produced. This module is the one legitimate builder.
+# This module is the one caller of two private seams: Verdict._add and _add_many,
+# private so no caller can assemble a verdict that verification never produced; and
+# _cose._check_algorithm and _verify_signature, internal to verification.
 """
 ``verify``: C2PA validation for the supported A.8 profile, producing a
 :class:`Verdict`.
@@ -23,10 +23,10 @@ not a suffix: for ``"a" + U+FEFF + <run> + U+0301`` the first order yields
 U+FEFF is a starter and blocks composition. We follow 15.12.1.3.1 because A.8.5
 designates the validation clause as normative.
 
-Validation runs the implemented mandatory assertion checks, the hard binding, and the
-claim signature, accumulating the applicable status codes. A mandatory assertion that
-this package cannot validate fails closed. Before hashing covered text, the verifier
-requires each declared wrapper exclusion to match a wrapper it located in the input.
+Validation runs three phases, assertions, hard binding and claim signature, and
+records the status codes each earns. An assertion that the specification requires
+validating, and this package cannot, fails closed. The text is hashed only when an
+exclusion range matches exactly one located wrapper.
 """
 
 from __future__ import annotations
@@ -81,15 +81,14 @@ class VerifyContext:
     parsed certificates are reused by each call to :func:`verify`."""
 
     now: datetime.datetime | None = None
-    """Fallback instant for certificate validity; ``None`` reads the current time.
+    """Instant at which certificate validity is judged; ``None`` reads the current time.
 
-    C2PA 15.8 prefers the time from a validated trusted ``sigTst2`` token. This
-    implementation does not validate such tokens, so it uses this verifier-supplied
-    instant. A supplied value must be timezone-aware."""
+    C2PA 15.8 uses a trusted, validated time-stamp's time when one is present; this
+    package validates no time-stamps. Must be timezone-aware."""
 
     trust_evaluator: TrustEvaluator = dataclasses.field(default_factory=NoTrustEvaluator)
-    """Decides whether a chain reaches an anchor. The default trusts nothing, which
-    is honest rather than a stub: with no anchors there is nothing to chain to."""
+    """Decides whether a chain reaches an anchor. Called only when ``anchors_pem``
+    holds at least one certificate. The default trusts nothing."""
 
     anchors: tuple[Certificate, ...] = dataclasses.field(init=False, default=())
     """Parsed anchors derived from ``anchors_pem``; not a constructor argument."""
@@ -112,13 +111,9 @@ class VerifyContext:
 def _hash_binding_bytes(encoded: bytes, exclusions: Sequence[tuple[int, int]]) -> bytes:
     """Apply 15.12.1.3.1 steps 5-7. Remove every range, normalize, encode.
 
-    This is also 9.2.4 ("Hashing unstructured text assets") and A.8.7.2
-    ("Normalization") in practice: the hash covers the NFC form of the visible text
-    with the wrapper's byte range removed, and nothing else.
-
-    A.8.5 designates 15.12.1.3.1 as the normative procedure, while A.8.7.3 describes
-    normalization before offset calculation. The module docstring and
-    ``docs/deviations.md`` work through the conflicting results with literal examples.
+    This is also 9.2.4 and A.8.7.2 in practice: the hash covers the NFC form of the
+    text with the excluded ranges removed, and nothing else. The module docstring gives
+    the conflict with A.8.7.3.
 
     Takes the document already encoded because the exclusion offsets are UTF-8 byte
     offsets.
@@ -191,14 +186,11 @@ def _resolve_algorithm(structure: dict[str, CborValue], claim: dict[str, CborVal
     algorithm.unsupported." 15.4.2 says the same for hashed_uri structures, resolving
     through "the nearest enclosing structure that contains an alg field".
 
-    ``alg`` is OPTIONAL in both data-hash-map (18.5.2) and $hashed-uri-map (8.4.2.1),
-    and we required it in both -- so a manifest using the common encoding, omitting
-    the per-structure value and inheriting from the claim, read as INVALID here.
+    ``alg`` is OPTIONAL in both data-hash-map (18.5.2) and $hashed-uri-map (8.4.2.1).
 
     A STRUCTURE THAT NAMES AN UNSUPPORTED ALGORITHM DOES NOT FALL BACK. Only ABSENCE
-    inherits. Falling back on a named-but-unsupported value would let a producer ask
-    for a weak hash and silently get a strong one, with neither party knowing which
-    was used.
+    inherits. Falling back would let a producer ask for a weak hash and silently get a
+    strong one, with neither party knowing which was used.
     """
     named = structure.get("alg")
     if named is not None:
@@ -216,15 +208,12 @@ def _expected_digest(hash_data: dict[str, CborValue]) -> bytes | StatusCode:
     C2PA 15.12.1.1: "If the ``hash`` field is not present, then the manifest shall be
     rejected with a failure code of ``assertion.dataHash.mismatch``."
 
-    ABSENT AND MALFORMED ARE DIFFERENT, and we collapsed them into ``malformed``. The
-    specification's split is principled rather than incidental: an assertion carrying
-    no ``hash`` is complete and well-formed and simply binds nothing, so the binding
-    did not hold -- a mismatch. A ``hash`` present as a string, an integer, an array or
-    a map is an assertion whose SYNTAX is wrong, which is what ``malformed`` names.
+    ABSENT AND MALFORMED DIFFER. An assertion with no ``hash`` is well-formed and binds
+    nothing, so the binding fails: a mismatch. A ``hash`` that is not a byte string is
+    wrong syntax, which is what ``malformed`` names.
 
-    Returning the digest OR a code, rather than a bool plus an out-parameter, keeps the
-    narrowing at the call site: a caller that has not handled the StatusCode branch
-    cannot reach bytes this function never vouched for.
+    Returning the digest or a code keeps the narrowing at the call site: a caller that
+    has not handled the code cannot reach bytes this function never vouched for.
     """
     if "hash" not in hash_data:
         return StatusCode.DATA_HASH_MISMATCH
@@ -266,9 +255,9 @@ def _binding_status(text: str, manifest: ManifestStore, matches: Sequence[Wrappe
         return (parameters,)
     algorithm, expected, exclusions = parameters
 
-    # 15.12.1.3.1 steps 2-3: the exclusion must correspond EXACTLY to a located
-    # wrapper. Without this an attacker chooses which bytes the hash covers, and
-    # could exclude the part of the text they altered.
+    # 15.12.1.3.1 steps 2-4: an exclusion must match EXACTLY one located wrapper.
+    # Without this an attacker chooses which bytes the hash covers, and could exclude
+    # the part of the text they altered.
     #
     # Suffix placement is a producer SHOULD in A.8.4.1, not a validator condition.
     # Validation is governed by the exact byte-range match here.
@@ -279,6 +268,7 @@ def _binding_status(text: str, manifest: ManifestStore, matches: Sequence[Wrappe
         return (StatusCode.DATA_HASH_MALFORMED,)
     if len(matched_wrappers) > 1:
         return (StatusCode.TEXT_MULTIPLE_WRAPPERS,)
+    # 15.12.1.1: an exclusion ending past the end of the asset is a mismatch.
     if any(start + length > len(encoded) for start, length in exclusions):
         return (StatusCode.DATA_HASH_MISMATCH,)
 
@@ -312,10 +302,9 @@ def _load_certificate(der: bytes) -> Certificate | None:
 def _load_chain(ders: Sequence[bytes]) -> tuple[list[Certificate] | None, int]:
     """Parse attacker-supplied DER, returning the unreadable x5chain index on failure.
 
-    ``cryptography`` parses some certificate fields lazily and does not expose a closed
-    exception set for malformed DER. ``_load_certificate`` therefore forces every
-    field this package later reads inside one attacker-input boundary. The broad catch
-    is confined to parsing and field access; any failure means that certificate slot is
+    ``cryptography`` parses some certificate fields lazily and does not document every
+    exception malformed DER can raise. ``_load_certificate`` therefore reads every
+    field this package uses later inside one broad catch; any failure marks that slot
     unreadable.
     """
     chain: list[Certificate] = []
@@ -327,10 +316,9 @@ def _load_chain(ders: Sequence[bytes]) -> tuple[list[Certificate] | None, int]:
     return chain, -1
 
 
-#: RFC 3986 scheme production. Any scheme at all, deliberately -- 15.10.3.3 scopes
-#: external work to "a hashed_ext_uri whose resource the validator CHOOSES to
-#: retrieve", and we choose to retrieve none of them, so singling out https would be
-#: inventing a distinction the clause does not draw.
+#: RFC 3986 scheme production. Any scheme: 15.10.3.3 scopes external work to "a
+#: hashed_ext_uri whose resource the validator chooses to retrieve", and this package
+#: retrieves none, so singling out https would draw a line the clause does not.
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
 
 _SELF_JUMBF = "self#jumbf="
@@ -352,14 +340,12 @@ def _assertion_label(url: str, manifest_label: str) -> str | None:
         self#jumbf=c2pa.assertions/<label>                     manifest-relative
         self#jumbf=/c2pa/<manifest-label>/c2pa.assertions/<label>   store-relative
 
-    The specification's own Example 1 uses the second, and we accepted only the first
-    -- so a conforming manifest read as INVALID.
+    The specification's own Example 1 uses the second.
 
     THE STORE-RELATIVE FORM IS NOT MERELY A LONGER PREFIX: it names a manifest, and
-    that manifest must be THIS one. Widening the prefix test instead of parsing the
-    label would let a claim point at a DIFFERENT manifest's assertion, which is
-    exactly what ``assertion.outsideManifest`` exists to catch. Returning None here
-    produces that code.
+    that manifest must be THIS one. A wider prefix test would let a claim point at a
+    DIFFERENT manifest's assertion. For a claim link, None becomes
+    ``assertion.outsideManifest``.
     """
     if url.startswith(_ASSERTION_URI_PREFIX):
         label = url[len(_ASSERTION_URI_PREFIX) :]
@@ -403,22 +389,20 @@ def _signature_uri_resolves(url: str, manifest_label: str) -> bool:
     return len(parts) == expected and parts[0] == manifest_label and parts[1] == LABEL_CLAIM_SIGNATURE
 
 
-#: Assertions a standard manifest must commit to. The hard binding ties the claim to
-#: the text, while 18.15.2 requires an actions assertion in created_assertions.
-#: Assertion-specific producer schemas such as AI disclosure are not generic
-#: validator requirements under 15.10.3.2.
-#: EXACT LABELS, not 6.4's ``__N`` instances -- so a store whose actions assertion
-#: exists only as ``c2pa.actions.v2__1``, with no base label, reports
-#: ``assertion.missing``. That is deliberate: 6.4 introduces the suffix as a way to add
-#: FURTHER assertions of a type ("c2pa.metadata, c2pa.metadata__1 and c2pa.metadata__2"),
-#: so an instance without its base is not a shape the convention describes. It is
-#: recorded here because the same labels ARE read through ``__N`` elsewhere -- by
-#: ``_actions_labels`` and ``_count_hard_bindings`` -- and one rule with two grammars is
-#: the kind of thing that looks like an oversight when it is a choice.
+#: Assertions that created_assertions must link: 18.15.2 requires an actions
+#: assertion. The hard binding is counted separately, in ``_store_shape_status``.
+#: Producer schemas such as AI disclosure are not validator requirements under
+#: 15.10.3.2, so they are not listed.
 #:
-#: Each entry is the set of labels that SATISFIES one requirement, not a single label.
-#: The actions requirement takes either version: 15.10.3.2.3 and Table 7 both name the
-#: pair, and requiring v2 alone rejected a conforming v1 manifest as assertion.missing.
+#: Each entry is the set of labels that SATISFIES one requirement. The actions
+#: requirement takes either version, since 15.10.3.2.3 and Table 7 name both.
+#:
+#: EXACT LABELS, not 6.4's ``__N`` instances, on purpose: a store whose actions
+#: assertion exists only as ``c2pa.actions.v2__1`` reports ``assertion.missing``. 6.4
+#: uses the suffix to add FURTHER assertions of a type ("c2pa.metadata,
+#: c2pa.metadata__1 and c2pa.metadata__2"), so an instance without its base is not a
+#: shape it describes. ``_actions_labels`` and ``_count_hard_bindings`` do read
+#: ``__N``; this is a choice, not an oversight.
 _REQUIRED_ASSERTIONS: tuple[frozenset[str], ...] = (frozenset({ASSERTION_ACTIONS, ASSERTION_ACTIONS_V1}),)
 
 
@@ -430,9 +414,9 @@ _REQUIRED_CLAIM_FIELDS = ("instanceID", "signature", "created_assertions", "clai
 def _claim_malformed(claim: dict[str, CborValue]) -> bool:
     """Apply 15.6.2's required-field check.
 
-    15.6.2 also requires claim_generator_info to contain a ``name``, and the field to
-    be a MAP -- claim-map-v2 declares ``$generator-info-map``, singular, where v1
-    declared an array. An array here is malformed for a c2pa.claim.v2 box.
+    15.6.2 also requires a ``name`` in claim_generator_info. claim-map-v2 (10.2.1)
+    declares that field as one map where v1 used an array, so an array is malformed in
+    a c2pa.claim.v2 box.
     """
     if any(field not in claim for field in _REQUIRED_CLAIM_FIELDS):
         return True
@@ -498,13 +482,11 @@ def _assertion_digest(label: str, algorithm: str, manifest: ManifestStore, cache
     let one target be named many times: ``created_assertions`` is not de-duplicated,
     and an actions assertion may carry many icon references (15.10.3.3).
 
-    MEMOIZATION RATHER THAN A CAP. A cap would be a policy guess about how many
-    references a conforming producer may legitimately write, and getting that guess
-    wrong rejects valid manifests -- the failure mode this package treats as equal in
-    weight to accepting invalid ones. Hashing identical bytes under an identical
-    algorithm twice cannot change the answer, so caching bounds the work at the store's
-    own size (three algorithms times the 2 MiB limit, worst case) while accepting and
-    rejecting exactly what it did before.
+    MEMOIZATION RATHER THAN A CAP. A cap would guess how many references a conforming
+    producer may write, and a wrong guess rejects valid manifests. Hashing the same
+    bytes with the same algorithm twice cannot change the answer, so the cache bounds
+    the work at the store's own size (three algorithms times the 2 MiB limit, worst
+    case) and accepts and rejects the same manifests as no cache would.
 
     Keyed by LABEL rather than by the bytes, because both callers resolve a label
     first, and hashing the key would cost the scan the cache exists to avoid.
@@ -534,9 +516,8 @@ def _link_status(
         # 15.10.3.1 gives this its OWN code, distinct from assertion.missing: "If the
         # URI does not refer to a location within the same C2PA Manifest (a
         # self#jumbf location), the claim shall be rejected with a failure code of
-        # assertion.outsideManifest." Reporting `missing` here would tell a caller
-        # their assertion is absent when the claim in fact pointed somewhere we will
-        # never follow -- resolving it would mean fetching an attacker-named URL.
+        # assertion.outsideManifest." The claim points somewhere this package never
+        # follows; `missing` would say the assertion is absent.
         return StatusCode.ASSERTION_OUTSIDE_MANIFEST, None
     if label not in manifest.assertion_bytes:
         return StatusCode.ASSERTION_MISSING, None
@@ -563,13 +544,10 @@ def _reference_status(
     hashedURI.mismatch."
 
     SEPARATE FROM ``_link_status`` ON PURPOSE, though the arithmetic is nearly the
-    same. That function implements 15.10.3.1, which walks the claim's
-    ``created_assertions`` and reports ``assertion.*`` codes; this implements
-    15.10.3.3, which walks references INSIDE structures and reports the unprefixed
-    ``hashedURI.*`` pair. The specification keeps both sets in its status table, and
-    telling an operator "an assertion is missing" when a generator icon failed to
-    resolve names the wrong object. Merging them would mean choosing one clause's codes
-    for both clauses' conditions.
+    same. That function implements 15.10.3.1 for claim links and reports
+    ``assertion.*`` codes; this implements 15.10.3.3 for references INSIDE structures
+    and reports the unprefixed ``hashedURI.*`` pair. "An assertion is missing" for an
+    icon that failed to resolve would name the wrong object.
 
     It can also return ``algorithm.unsupported``, by way of 15.4's resolution, which the
     clause folds in with "any possible failure codes".
@@ -580,9 +558,7 @@ def _reference_status(
 
     An external reference is passed over, not failed. The clause scopes external work
     to "a hashed_ext_uri whose resource the validator chooses to retrieve", and this
-    package never touches the network -- a verifier whose answer depends on network
-    conditions, or on whoever controls an endpoint, is not the offline verifier it
-    claims to be.
+    package makes no network call.
     """
     url = reference.get("url")
     if not isinstance(url, str):
@@ -616,9 +592,8 @@ def _claim_references(claim: dict[str, CborValue]) -> list[dict[str, CborValue]]
     claim_generator_info field of the claim-map or claim-map-v2, then its value shall
     be validated as described in Section 15.10.3.3, Validation of References."
 
-    We do not EMIT an icon, so this is read-side only. It still matters: a third
-    party's claim may carry one, and a manifest we call VALID must not contain a
-    reference we never checked.
+    This package emits no icon, but a third party's claim may carry one, and a
+    manifest called VALID must not hold a reference nobody checked.
     """
     return _generator_icon(claim.get("claim_generator_info"))
 
@@ -626,9 +601,7 @@ def _claim_references(claim: dict[str, CborValue]) -> list[dict[str, CborValue]]
 def _generator_icon(generator: CborValue) -> list[dict[str, CborValue]]:
     """The ``icon`` of one generator-info-map, as a list of zero or one reference.
 
-    A list rather than an Optional because every caller concatenates: the claim has
-    one generator-info-map, an action may have one or many, and returning the same
-    shape from each keeps the collection a single flat comprehension.
+    A list rather than an Optional, because every caller concatenates the results.
     """
     if not isinstance(generator, dict):
         return []
@@ -652,10 +625,6 @@ def _action_references(payload: CborValue) -> list[dict[str, CborValue]]:
     described in Section 15.10.3.3." And: "For each template in the templates list: If
     there is an icon field in the action-template-map-v2, then it shall be validated as
     described in Section 15.10.3.3."
-
-    THE SAME THREE CODES REACH US BY A SECOND ROUTE. The claim generator's icon
-    (15.6.2) is the site that made the procedure necessary; these are the sites that
-    make it worth having as a function rather than as a branch.
 
     ``parameters.relatedAssertions`` is not collected here. Its rule also constrains
     the array's shape and forbids targets that are ingredient or actions assertions.
@@ -735,11 +704,9 @@ def _resolve_links(
 ) -> tuple[list[tuple[str, str]], StatusCode | None]:
     """Resolve links in order, retaining each successful label and original URL.
 
-    A list rather than a set because 15.10.3.2.3 defines "the first actions assertion"
-    against the claim's array, so link order is part of a rule rather than an incidental
-    property of how we iterate. The partial list is returned with the first failure:
-    15.10.3.1 requires one success result for every preceding hash match even when a
-    later link makes the claim invalid.
+    A list rather than a set: 15.10.3.2.3 defines "the first actions assertion" by
+    position in the claim's arrays. The partial list is returned with the first
+    failure, so every link that matched before it still records its 15.10.3.1 success.
     """
     resolved: list[tuple[str, str]] = []
     for link in links:
@@ -777,12 +744,9 @@ def _assertion_result(
     # scoping it per-loop would leave most of the hash amplification standing.
     cache: DigestCache = {}
 
-    # ORDERED lists, not sets: 15.10.3.2.3 defines "the first actions assertion" against
-    # the created_assertions array, so link order is part of a rule. Gathered assertions
-    # are authenticated by the SAME hashed URI as created ones -- declaring an assertion
-    # is not trusting it, and 15.10.3.1 applies one algorithm to both -- and are kept
-    # apart only because the required-assertion set and the actions rules are defined
-    # against created_assertions alone.
+    # Gathered assertions are authenticated like created ones (15.10.3.1). They stay
+    # apart because the required-assertion rule reads created_assertions alone and the
+    # actions rule ranks each array on its own.
     created_resolved, failure = _resolve_links(created, manifest, cache)
     if failure is not None:
         return [url for _, url in created_resolved], (failure, None)
@@ -794,17 +758,11 @@ def _assertion_result(
     claim_order = [label for label, _ in created_resolved]
     gathered_order = [label for label, _ in gathered_resolved]
 
-    # 15.6.2 routes the claim generator's icon through 15.10.3.3, and 15.10.3.2.3 routes
-    # an action's softwareAgent and template icons through the same clause. Evaluated
-    # lazily, AFTER the store's own shape, so a malformed store is rejected before
-    # references inside its assertions are traversed.
-    # EVERY actions assertion, not just the base label: 6.4's __N instances each carry
-    # their own softwareAgent and templates, so reading one label left a poisoned icon
-    # in c2pa.actions.v2__1 unchecked while the same file already counted __N instances
-    # for the hard binding.
-    # A generator keeps traversal behind the store-shape check. Labels are deduplicated
-    # because a repeated link resolves to the same assertion and cannot change the
-    # answer; dict.fromkeys preserves the first occurrence used by 15.10.3.2.3.
+    # 15.6.2 sends the claim generator's icon through 15.10.3.3, and 15.10.3.2.3 sends
+    # each action's softwareAgent and template icons there too, for EVERY actions
+    # assertion, 6.4's __N instances included. The generator defers this walk until
+    # the store shape has passed. A repeated label resolves to the same assertion, so
+    # dict.fromkeys drops repeats.
     references = itertools.chain(
         _claim_references(manifest.claim),
         (
@@ -837,8 +795,8 @@ def _check_assertions(manifest: ManifestStore, verdict: Verdict) -> tuple[Verdic
     return verdict, True
 
 
-#: 15.10.1.2's "inception" actions: an asset is either newly created, or opened from
-#: something that already existed.
+#: 15.10.1.2 and 18.15.2: exactly one c2pa.created or c2pa.opened action across all
+#: actions assertions. 15.10.3.2.3 puts it first in the first actions assertion.
 _INCEPTION_ACTIONS = frozenset({"c2pa.created", "c2pa.opened"})
 
 
@@ -847,24 +805,18 @@ def _actions_labels(claim_order: list[str]) -> list[str]:
 
     C2PA 6.4: "Multiple assertions of the same type can occur in the same manifest...
     by adding a double-underscore and a monotonically increasing index to the label."
-    So ``c2pa.actions.v2__1`` is a second actions assertion, not a different assertion
-    type, and reading only the base label made a store carrying both invisible to
-    15.10.1.2's "exactly one actions assertion".
+    So ``c2pa.actions.v2__1`` is a second actions assertion, not a different type.
 
-    ORDER COMES FROM THE CLAIM. 15.10.3.2.3 defines "first" against the
-    created_assertions array, so a store that happens to serialize ``__1`` ahead of the
-    base label cannot change which assertion is first -- and neither can a third-party
-    JUMBF reader that iterates its boxes differently from ours.
+    ORDER COMES FROM THE CLAIM. 15.10.3.2.3 defines "first" by position in the claim's
+    created_assertions or gathered_assertions array, so the order of boxes in the
+    store cannot change which assertion is first.
     """
-    # BOTH LABELS. 15.10.3.2.3 opens "If the assertion's label is c2pa.actions or
-    # c2pa.actions.v2", and Table 7 lists them as one row; reading only v2 rejected a
-    # conforming v1 manifest as assertion.missing. 5.1's rule is "can be read, but never
-    # written" -- we still emit v2 only.
+    # BOTH VERSIONS. 15.10.3.2.3 opens "If the assertion's label is c2pa.actions or
+    # c2pa.actions.v2", and Table 7 lists them as one row. 5.1: a deprecated construct
+    # "can be read, but never written"; the producer emits v2 only.
     #
-    # Ordered by the CLAIM, not by label, so a v1 and a v2 assertion in one store are
-    # ranked the way created_assertions ranks them. Building the two lists separately
-    # and concatenating would have made every v1 assertion sort ahead of every v2 one
-    # and silently changed which assertion counts as first.
+    # One pass over the claim, not one list per version, so a v1 and a v2 assertion
+    # keep their order in the claim.
     bases = (ASSERTION_ACTIONS, ASSERTION_ACTIONS_V1)
     return [label for label in claim_order if _is_label_instance(label, bases)]
 
@@ -1244,17 +1196,14 @@ def _store_shape_status(
 ) -> StatusCode | None:
     """Check the assertion store as a WHOLE, once every link has resolved.
 
-    Separated from the per-link loop because none of these is a question about a single
-    URI. The checks cover required assertions, hard bindings, parent ingredients,
-    repository receipts, actions, and assertions that the claim never linked.
-
-    The actions rule reads assertion content; the remaining checks use resolved labels.
+    None of these is a question about a single URI. The checks cover required
+    assertions, hard bindings, parent ingredients, repository receipts, actions,
+    type-specific assertion rules, and assertions that the claim never linked.
     """
     # REQUIRED assertions are checked against created_assertions ALONE. 18.15.2 says
     # the actions assertion shall be "present in the created_assertions array", and the
     # 2.4 change log makes it explicit: "Required that the mandatory actions assertion
-    # appear only in created_assertions (not gathered_assertions)." A gathered hard
-    # binding binds another asset rather than this claim's asset.
+    # appear only in created_assertions (not gathered_assertions)."
     created = set(claim_order)
     failure: StatusCode | None = None
     if any(created.isdisjoint(accepted) for accepted in _REQUIRED_ASSERTIONS):
@@ -1262,10 +1211,9 @@ def _store_shape_status(
 
     # 15.10.1.2: "Validate that there is exactly one hard binding to content
     # assertion... If there is more than one such assertion, the manifest shall be
-    # rejected with a failure code of assertion.multipleHardBindings." Checked BEFORE
-    # the binding is evaluated, so it is never computed against an ambiguous store.
-    # Count what the claim links, not every box the store holds. An unlinked box is
-    # unauthenticated and is reported separately as assertion.undeclared.
+    # rejected with a failure code of assertion.multipleHardBindings." Count only
+    # created_assertions: a gathered hard binding binds another asset. An unlinked box
+    # is reported separately as assertion.undeclared.
     hard_bindings = _count_hard_bindings(claim_order)
     if failure is None and hard_bindings == 0:
         failure = StatusCode.CLAIM_HARD_BINDINGS_MISSING
@@ -1279,7 +1227,7 @@ def _store_shape_status(
     # reads Standard Manifests only, so a linked receipt here is always in the wrong
     # manifest type. The status registry has no code for that inverse placement:
     # manifest.update.invalid is specifically an UPDATE manifest carrying a forbidden
-    # assertion. Table 4 therefore leaves general.error as the truthful fallback.
+    # assertion. Table 4's general.error is the fallback.
     if failure is None and any(
         _is_label_instance(label, (ASSERTION_REPOSITORY_RECEIPT,)) for label in (*claim_order, *gathered_order)
     ):
@@ -1294,13 +1242,9 @@ def _store_shape_status(
     # 15.10.3.1: "If an assertion that is present in the assertion store is not
     # referenced by an element of either the created_assertions or gathered_assertions
     # arrays in the claim ... the claim shall be rejected with a failure code of
-    # assertion.undeclared." An assertion in the store that the claim does not commit
-    # to is signed by nothing. Rejected rather than ignored: a consumer reading the
-    # store directly would otherwise see attacker-authored content beside authentic
-    # content, with nothing in the verdict distinguishing them.
-    #
-    # ``assertion.undeclared`` distinguishes an extra store box from the opposite case,
-    # where the claim names an assertion the store lacks.
+    # assertion.undeclared." Nothing signs such an assertion. Rejected rather than
+    # ignored: a consumer reading the store directly would otherwise see unsigned
+    # content beside signed content, with nothing in the verdict telling them apart.
     if failure is None and set(manifest.assertion_bytes) - set(claim_order) - set(gathered_order):
         failure = StatusCode.ASSERTION_UNDECLARED
 
@@ -1318,20 +1262,16 @@ def _check_binding(
 
 
 def _accept_credential(chain: list[Certificate]) -> tuple[StatusCode, str] | CertificatePublicKeyTypes:
-    """Whether the leaf meets the X.509 profile, and if so return its key.
+    """Check the carried chain against the X.509 profile, and return the leaf's key.
 
-    Algorithm/key compatibility belongs to signature validation, after the protected
-    ``alg`` value is known. A profile-conforming EC or RSA certificate is not an
-    invalid credential merely because this package cannot verify its signature.
+    Whether the key suits the algorithm is checked with the signature, once the
+    protected ``alg`` value is known.
     """
     try:
         check_certificate_chain_profile(chain)
     except ProfileError as exc:
-        # A profile violation is signingCredential.invalid -- a hard reject where the
-        # manifest is not even Valid -- and is NOT the same as an unreachable anchor.
-        # The message is CARRIED, not discarded: check_certificate_chain_profile already
-        # computed exactly which rule failed, and throwing that away leaves a caller
-        # with a bare code and no idea which extension to fix.
+        # Unlike untrusted, signingCredential.invalid makes the manifest INVALID. Keep
+        # the message: it names the rule that failed.
         return StatusCode.SIGNING_CREDENTIAL_INVALID, str(exc)
 
     # _load_chain already forced this lazy parse inside the hostile-DER boundary, and
@@ -1339,8 +1279,8 @@ def _accept_credential(chain: list[Certificate]) -> tuple[StatusCode, str] | Cer
     return chain[0].public_key()
 
 
-# Each failure returns its C2PA status where it is classified. Folding these exits into
-# a second failure-object hierarchy made the flow longer and duplicated COSE's types.
+# PLR0911: one return per failing step, each with its own C2PA status. An exception
+# hierarchy in their place would duplicate _cose's error types.
 def _check_signature(  # noqa: PLR0911
     manifest: ManifestStore,
     verdict: Verdict,
@@ -1399,11 +1339,10 @@ def _check_signature(  # noqa: PLR0911
 
     verdict = verdict._add(StatusCode.CLAIM_SIGNATURE_VALIDATED)
 
-    # C2PA 15.8 prefers a validated trusted sigTst2 time. This implementation does not
-    # validate sigTst2, so it uses the verifier-supplied instant or current time. The
-    # check covers the certificates carried in x5chain. RFC 5280 path construction,
-    # further path certificates, revocation data, and trust-anchor policy belong to
-    # the caller's TrustEvaluator.
+    # C2PA 15.8 uses a trusted, validated time-stamp's time when one is present. This
+    # package validates no time-stamps, so it uses the caller's instant or the clock.
+    # Only certificates carried in x5chain are checked; RFC 5280 path building,
+    # revocation and trust-anchor policy belong to the caller's TrustEvaluator.
     outside_index = _first_certificate_outside_validity(chain, context.now or _utcnow())
     if outside_index is not None:
         role = "signing certificate" if outside_index == 0 else f"x5chain[{outside_index}] carried CA"
@@ -1431,10 +1370,8 @@ def _utcnow() -> datetime.datetime:
 def _first_certificate_outside_validity(chain: list[Certificate], when: datetime.datetime) -> int | None:
     """Return the first out-of-window x5chain index, or ``None``.
 
-    This checks the signer and each CA carried in ``x5chain``. A caller-owned path
-    validator remains responsible for any further certificate up to its trust anchor.
-    The timezone-aware certificate accessors are compared with a timezone-aware
-    verifier instant.
+    This checks the signer and each CA carried in ``x5chain``. A caller's path
+    validator is responsible for any further certificate up to its trust anchor.
     """
     return next(
         (
@@ -1449,9 +1386,9 @@ def _first_certificate_outside_validity(chain: list[Certificate], when: datetime
 def _is_trusted(chain: list[Certificate], context: VerifyContext) -> tuple[bool, str | None]:
     """Ask the caller's evaluator whether the chain reaches an anchor.
 
-    An unreachable anchor is the normal ``signingCredential.untrusted`` result. If the
-    caller's evaluator raises, verification also returns untrusted and carries the
-    exception type and message in the status explanation.
+    With no anchors, the answer is untrusted and the evaluator is not called. If the
+    evaluator raises, the answer is also untrusted, with the exception type and message
+    in the status explanation.
     """
     anchors = list(context.anchors)
     if not anchors:
@@ -1511,9 +1448,8 @@ def verify(text: str, *, context: VerifyContext | None = None) -> Verdict:
     surrogate is not a text asset this specification can describe, so there is no
     verdict to give and :class:`UnencodableTextError` is raised instead.
 
-    Certificate parsing is kept inside :func:`_load_chain`, including fields that
-    ``cryptography`` parses lazily, so hostile certificate bytes become an ``INVALID``
-    verdict rather than leaking backend exceptions.
+    Hostile certificate bytes, including fields ``cryptography`` parses lazily, become
+    an ``INVALID`` verdict, not a backend exception.
 
     **A ``VALID`` result carrying ``signingCredential.untrusted`` is the expected
     outcome for a self-signed credential and is not an error.** This package bundles
@@ -1538,8 +1474,9 @@ def verify(text: str, *, context: VerifyContext | None = None) -> Verdict:
     match, manifest = selected
 
     verdict = Verdict(state=Provenance.INVALID, span=match.span, manifest=manifest)
-    # Assertions FIRST: the hard binding lives in an assertion, and reading it before
-    # the claim's hashed-URI link is checked means trusting an unauthenticated map.
+    # Every phase runs and records its codes; 15.1.2 lists them in no particular order.
+    # The verdict is VALID only if all three pass, so a hard binding read from an
+    # assertion whose link failed never counts.
     verdict, assertions_ok = _check_assertions(manifest, verdict)
     verdict, binding_ok = _check_binding(text, manifest, verdict, matches)
     verdict, signature_ok, trusted = _check_signature(manifest, verdict, context)

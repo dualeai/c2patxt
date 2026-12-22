@@ -1,8 +1,7 @@
 """JUMBF, ISO/IEC 19566-5:2023 as constrained by C2PA 2.4 clause 11.1.
 
-The box layout follows ISO/IEC 19566-5; its public SIST preview includes the
-LBox/XLBox/TBox rules used here. C2PA 11.1 constrains the description boxes and content
-types. ISO BMFF/JUMBF box fields use big-endian byte order.
+The LBox/XLBox/TBox rules come from the public SIST preview of ISO/IEC 19566-5. C2PA
+11.1 constrains the description boxes and content types. Box fields are big-endian.
 """
 
 from __future__ import annotations
@@ -32,8 +31,7 @@ _LBOX_RESERVED_MAX = 7
 # Characters forbidden in a label by C2PA 11.1.4.1.1.
 _FORBIDDEN_LABEL_CHARS = frozenset("/;?#\ufeff\uffff")
 
-# C0 controls, DEL and the C1 range, plus the surrogate range. Named because the
-# bare hex reads as noise at the point of use.
+# C0 controls, DEL and the C1 range, plus the surrogate range (11.1.4.1.1).
 _C0_MAX = 0x1F
 _DEL = 0x7F
 _C1_MAX = 0x9F
@@ -44,8 +42,7 @@ _SURROGATE_MAX = 0xDFFF
 class Toggle:
     """jumd toggle bits, and the field each one gates.
 
-    Bit 0x10 is part of the 2023 edition; its foreword lists the CBOR content type,
-    Padding Box and private description entry among that edition's additions.
+    Bit 0x10, Private, was added in the 2023 edition; C2PA 11.1.4.1.2 gives its mask.
     """
 
     REQUESTABLE = 0x01
@@ -156,8 +153,8 @@ class JumbfBox:
 
     description: DescriptionBox
     content: tuple[tuple[bytes, bytes], ...]
-    """(TBox, payload) pairs. Payloads are opaque here; nested superboxes are
-    re-parsed by the caller so this module stays a pure box codec."""
+    """(TBox, payload) pairs. Payloads are opaque: the caller parses nested
+    superboxes, so this codec never recurses."""
 
 
 def _box(tbox: bytes, payload: bytes) -> bytes:
@@ -193,10 +190,10 @@ def serialize_superbox(box: JumbfBox) -> bytes:
 def _read_header(data: bytes, offset: int) -> tuple[int, bytes, int]:
     """Read LBox/TBox/XLBox. Returns (box_length, tbox, payload_offset).
 
-    ISO 19566-5 clause 4.3, quoted verbatim from the published sample: LBox is a
-    4-byte big-endian integer covering the whole box; ``LBox == 1`` means an 8-byte
-    XLBox follows the TBox and carries the real length; ``LBox == 0`` means the box
-    runs to the end of the file; "the values 2-7 are reserved".
+    ISO 19566-5 clause 4.3: LBox is a 4-byte big-endian length of the whole box;
+    ``LBox == 1`` means an 8-byte XLBox after the TBox carries the length;
+    ``LBox == 0`` means the box runs to the end of the data; "the values 2-7 are
+    reserved".
     """
     if offset + _HEADER_SIZE > len(data):
         msg = "truncated box header"
@@ -211,11 +208,9 @@ def _read_header(data: bytes, offset: int) -> tuple[int, bytes, int]:
             msg = "truncated XLBox"
             raise JumbfError(msg, payload_offset)
         (length,) = struct.unpack(">Q", data[payload_offset : payload_offset + _XLBOX_SIZE])
-        # The XLBox value covers LBox + TBox + XLBox itself, so anything below that
-        # is structurally impossible. Without this guard a declared 0 makes the
-        # content loop advance by nothing and spin forever, and a value between 1
-        # and 15 leaves payload_offset past the box end, so the loop resumes INSIDE
-        # the XLBox field and can report a fabricated box in place of a real one.
+        # The XLBox value covers LBox + TBox + XLBox, so it is at least 16. Without
+        # this check a 0 makes the content loop spin forever, and 1 to 15 makes it
+        # resume inside the XLBox field and report a box that is not there.
         if length < _HEADER_SIZE + _XLBOX_SIZE:
             msg = f"XLBox {length} is shorter than the header it must cover"
             raise JumbfError(msg, payload_offset)
@@ -225,8 +220,7 @@ def _read_header(data: bytes, offset: int) -> tuple[int, bytes, int]:
     if lbox <= _LBOX_RESERVED_MAX:
         msg = f"LBox value {lbox} is reserved by ISO 19566-5 clause 4.3"
         raise JumbfError(msg, offset)
-    # 0 and 1 are handled above and 2-7 are reserved, so a plain LBox reaching this
-    # point is already at least _HEADER_SIZE. The XLBox path is bounded separately.
+    # Here lbox >= 8 = _HEADER_SIZE, so the content loop always moves forward.
     return lbox, tbox, payload_offset
 
 

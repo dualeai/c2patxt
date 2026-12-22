@@ -6,17 +6,15 @@ $ make test        # static checks + every test except benchmarks
 $ make lint        # ruff format, ruff check --fix, pyright strict, vulture
 ```
 
-`make test` and `make lint` must be green before a pull request. CI runs
-`make test-static` and `make test-func` — the same checks, not the same targets: it
-cannot run `make lint`, which rewrites files rather than reporting on them.
+`make test` and `make lint` must pass before a pull request. CI runs the two halves of
+`make test`, `make test-static` and `make test-func`, but not `make lint`, which
+rewrites files.
 
 **Branch from `develop` and open the pull request against `develop`.** `main` is the
-release branch: it is what the publish workflow reads and what `git describe` tags. Work
-lands on `develop` first and reaches `main` when a release is cut.
+release branch; work reaches it when a release is cut.
 
-Dependabot version-update pull requests follow the same rule. GitHub always opens
-Dependabot security-update pull requests against the default branch, so those target
-`main`; the Test workflow also covers that branch.
+Dependabot version updates follow the same rule. GitHub opens Dependabot security
+updates against the default branch, `main`; the Test workflow also runs there.
 
 **Commit subjects are [Conventional Commits](https://www.conventionalcommits.org)** —
 `feat:`, `fix:`, `docs:`, `test:`, `ci:`, `refactor:` — because the release notes are
@@ -36,11 +34,10 @@ Database for normalization or the RFC 8949 corpus for CBOR — assert against th
 instead.
 
 **A test must fail if you break the code it covers.** Before adding one, delete the
-function body in your head: if the test still passes, the assertion is too weak. This
-is not theoretical. Two shapes recur: a corpus test that catches every exception the
-decoder can raise, so an unconditional `raise` satisfies it; and an assertion pinning
-the wrong value while citing the clause that contradicts it, so the test *defends* the
-defect.
+function body in your head: if the test still passes, the assertion is too weak. Two
+shapes recur: a corpus test that catches every exception the decoder can raise, so an
+unconditional `raise` satisfies it; and an assertion pinning the wrong value while
+citing the clause that contradicts it, so the test *defends* the defect.
 
 **Write the failing test first.** Reproduce the bug, watch the test fail, then fix it.
 Prefer parametrized cases: a defect where one input behaves differently from its
@@ -59,7 +56,7 @@ invisible characters; a file containing them literally is one no reviewer, diff 
 or terminal renders honestly.
 
 **If you break the code deliberately — to check a test bites — two traps turn a broken
-probe green.** Both have caught someone here:
+probe green:**
 
 - **Stale bytecode after a same-length revert.** Python invalidates a `.pyc` on source
   size and mtime, and `0xFFFE` → `0xFFFF` changes neither at second granularity, so the
@@ -79,10 +76,8 @@ with both sides quoted**, not in a code comment. The document exists because tha
 reasoning is recoverable from nowhere else. A clause cited in `src/` should also appear
 in [docs/c2pa-compatibility.md](docs/c2pa-compatibility.md).
 
-No test grades that inventory against source comments. A clause number in a comment is
-not evidence that its rule executes, and deleting a filename from a table row can make
-such a test pass without fixing the claim. Review each row against behavior or wire
-tests instead.
+No test checks that inventory against source comments: a clause number in a comment
+does not prove its rule runs. Review each row against behavior or wire tests.
 
 ## Changing the wire format
 
@@ -91,10 +86,9 @@ conformance vector file. Text marked by an older version must keep verifying, or
 compliance artefact was worthless.
 
 `tests/test_vector_file.py::test_the_signed_manifest_bytes_are_exactly_what_they_were`
-is what holds this — a SHA-256 over one fully pinned `embed()`. Nothing else in the
-suite covers the emitted bytes, down to a four-byte change in the COSE `x5chain`
-encoding. Adding vector records is MINOR; changing what a
-record means is MAJOR.
+holds this: a SHA-256 over one fully pinned `embed()`. Nothing else in the suite
+covers the emitted bytes, down to a four-byte change in the COSE `x5chain` encoding.
+Adding vector records is MINOR; changing what a record means is MAJOR.
 
 ## Changing anything under `tests/vectors/`
 
@@ -102,15 +96,12 @@ Refreshing a standards corpus is a separate step: `make download-vectors-cose` a
 `make download-vectors-cbor` re-fetch the COSE and CBOR working-group vectors;
 `make download-vectors` does both. Record the upstream commit and licence in the
 adjacent `PROVENANCE.md`, run the consuming CBOR/COSE tests, and read the diff before
-committing. Git already authenticates the committed files; there is no second checksum
-manifest over the same tree.
+committing.
 
 ## Benchmarks
 
-`make test-bench` runs them; CI runs them via CodSpeed on pushes and pull requests against
-`main` and `develop`.
-What a benchmark holds, what an assertion holds, and the two things that will mislead
-you reading a local run are in [docs/benchmarks.md](docs/benchmarks.md).
+`make test-bench` runs them. [docs/benchmarks.md](docs/benchmarks.md) says what CI
+measures, what stays in assertions, and the two traps of a local run.
 
 ## Cutting a release
 
@@ -124,8 +115,7 @@ implementation" — a regulator reading a boast goes looking for the gap, and an
 project already self-describes that way. Do not call this "the C2PA text library"; it
 is *our implementation of* C2PA text marking.
 
-Prefer the shorter word, cut what can be cut, and never use a long word where a short
-one will do.
+Never use a long word where a short one will do, and cut every word you can.
 
 ## Security
 

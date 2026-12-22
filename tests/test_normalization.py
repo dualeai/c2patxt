@@ -6,9 +6,11 @@ Independent expected values come from the Unicode Character Database via
 TWO PROPERTIES THAT POINT IN OPPOSITE DIRECTIONS
 ------------------------------------------------
 1. The MARK survives all four normalization forms, including the compatibility ones.
-   This is counter-intuitive enough that a reviewer will assume NFKC strips it.
-2. The VISIBLE TEXT may well change under normalization, and its byte offsets with
-   it. That is exactly why the hard binding is computed over the NFC form.
+   A reviewer may assume NFKC strips it; it does not.
+2. The VISIBLE TEXT can change under normalization, and its byte offsets with it.
+   That is why the hard binding is computed over the NFC form.
+
+Combining marks are spelled as escapes: in source they render as one character.
 """
 
 from __future__ import annotations
@@ -17,8 +19,6 @@ import unicodedata
 from typing import Literal
 
 import pytest
-from cryptography import x509
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from c2patxt import Provenance, TextNormalizationError, VerifyContext, embed, locate, verify
 from c2patxt.constants import MARKER, MAX_NONSTARTERS
@@ -32,11 +32,6 @@ Form = Literal["NFC", "NFD", "NFKC", "NFKD"]
 FORMS: list[Form] = ["NFC", "NFD", "NFKC", "NFKD"]
 
 
-@pytest.fixture(scope="session")
-def signer(signing_key: Ed25519PrivateKey, signing_certificate: x509.Certificate) -> Signer:
-    return Signer(private_key=signing_key, certificates=(signing_certificate,))
-
-
 # --------------------------------------------------------------------------------
 # Why the mark survives normalization at all
 # --------------------------------------------------------------------------------
@@ -47,13 +42,12 @@ def signer(signing_key: Ed25519PrivateKey, signing_certificate: x509.Certificate
 #: under test would move the question along with any mistake in them.
 @pytest.mark.parametrize("codepoint", [0xFEFF, 0xFE00, 0xFE0F, 0xE0100, 0xE01EF])
 def test_the_mark_codepoints_have_no_decomposition(codepoint: int) -> None:
-    """The ROOT CAUSE, asserted directly rather than inferred from round trips.
+    """Why the mark survives: asserted on the UCD, not inferred from round trips.
 
-    Normalization can only reorder characters with a non-zero combining class or
-    replace ones with a decomposition mapping. U+FEFF and every variation selector
-    have ccc=0 and no mapping, canonical or compatibility, so all four forms are
-    the identity on them. Every "the mark survives X" test below follows from this;
-    if this one ever fails, the others are testing a coincidence.
+    Normalization reorders characters with a non-zero combining class and replaces
+    ones with a decomposition mapping. U+FEFF and the variation selectors have ccc=0
+    and no mapping, canonical or compatibility. If this fails, the "the mark survives"
+    tests below pass by chance.
     """
     char = chr(codepoint)
     assert unicodedata.combining(char) == 0
@@ -83,12 +77,9 @@ def test_decomposing_the_stored_text_invalidates_this_mark(form: Form, signer: S
     assert verify(marked).state is Provenance.VALID
     verdict = verify(unicodedata.normalize(form, marked))
     assert verdict.state is Provenance.INVALID
-    # THE BINDING is what must catch this, and it catches it at step 3 rather than at the
-    # digest: decomposing lengthens the visible text, so the wrapper slides and the
-    # exclusion the claim declared no longer names a located wrapper. INVALID on its own
-    # would also be satisfied by a decomposition that damaged the wrapper -- a different
-    # finding, and one that would mean the mark is fragile rather than that the text
-    # changed.
+    # The binding catches it, at 15.12.1.3.1 step 3: decomposing lengthens the visible
+    # text, so the declared exclusion no longer names the wrapper. INVALID alone would
+    # also hold if the decomposition had damaged the wrapper itself.
     assert StatusCode.DATA_HASH_MALFORMED in verdict.codes()
 
 
@@ -111,16 +102,22 @@ def test_replacing_a_ligature_invalidates_the_mark(form: Form, text: str, signer
 
 
 def test_suffix_placement_makes_the_orderings_identical(signer: Signer) -> None:
-    """THE reason embed() always appends.
+    """Why embed() always appends.
 
     With the wrapper as a suffix there is nothing after it to compose with, so a
-    verifier reading A.8.7.3 and a verifier reading 15.12.1.3.1 hash the same bytes.
-    The interoperability risk is designed out rather than documented around.
+    verifier reading A.8.7.3 (normalize, then remove the wrapper) and one reading
+    15.12.1.3.1 (remove, then normalize) hash the same bytes.
     """
-    marked = embed("á and 가", signer, DISCLOSURE)
-    visible = marked[: marked.index(MARKER)]
-    assert marked.index(MARKER) == len(visible)
+    marked = embed("a\u0301 and \u1100\u1161", signer, DISCLOSURE)
+    span = locate(marked)
+    assert span is not None
+    encoded = marked.encode("utf-8")
+    assert span.utf8_stop == len(encoded), "the wrapper is not a suffix"
+
+    visible = encoded[: span.utf8_start].decode("utf-8")
+    wrapper = encoded[span.utf8_start :].decode("utf-8")
     assert unicodedata.normalize("NFC", visible) == visible
+    assert unicodedata.normalize("NFC", marked) == visible + wrapper
 
 
 # --------------------------------------------------------------------------------
@@ -129,29 +126,30 @@ def test_suffix_placement_makes_the_orderings_identical(signer: Signer) -> None:
 
 
 def test_locate_reports_offsets_in_the_as_stored_frame(signer: Signer) -> None:
-    """Slicing the caller's own bytes with the reported span must work.
+    """The span indexes the caller's own bytes, even when they are not NFC.
 
-    A span in a normalized frame would be unusable against the string the caller
-    actually holds, which is the only string they have.
+    A span in the NFC frame would not fit the string the caller holds.
     """
-    marked = embed("café", signer, DISCLOSURE)
-    span = locate(marked)
+    marked = embed("cafe\u0301", signer, DISCLOSURE)
+    # embed() stores "caf\u00e9"; foreign input may carry the decomposed form instead.
+    stored = "cafe\u0301" + marked[marked.index(MARKER) :]
+    span = locate(stored)
     assert span is not None
 
-    encoded = marked.encode("utf-8")
+    # "cafe" is 4 bytes and U+0301 is 2, so the marker starts at byte 6 as stored. In
+    # the NFC frame, where U+00E9 is 2 bytes, it would start at byte 5.
+    assert span.utf8_start == 6
+    encoded = stored.encode("utf-8")
     assert encoded[span.utf8_start : span.utf8_start + 3].decode("utf-8") == MARKER
     assert span.utf8_stop == len(encoded)
 
 
 def test_embed_normalizes_so_the_stored_and_nfc_frames_coincide(signer: Signer) -> None:
-    """Our own output has no frame ambiguity, because we normalize before marking.
-
-    Third-party marks may still need the distinction; ours never do, and that is a
-    property worth asserting rather than assuming.
-    """
-    marked = embed("café", signer, DISCLOSURE)
+    """Our own output has no frame ambiguity, because we normalize before marking."""
+    marked = embed("cafe\u0301", signer, DISCLOSURE)
     assert unicodedata.normalize("NFC", marked) == marked
-    assert marked[: marked.index(MARKER)] == "café"
+    # The UCD gives U+00E9 the canonical decomposition 0065 0301.
+    assert marked[: marked.index(MARKER)] == "caf\u00e9"
 
 
 def test_stream_safe_limit_counts_the_nfkd_form(signer: Signer) -> None:

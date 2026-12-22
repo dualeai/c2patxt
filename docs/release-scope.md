@@ -8,8 +8,7 @@ in [c2pa-compatibility.md](c2pa-compatibility.md); choices where clauses conflic
 leave a gap are in [deviations.md](deviations.md).
 
 The public result distinguishes an intact but untrusted credential (`VALID`) from one
-approved by the caller's `TrustEvaluator` (`TRUSTED`). The package ships no anchors
-and provides no remote retrieval.
+approved by the caller's `TrustEvaluator` (`TRUSTED`).
 
 ## Excluded
 
@@ -19,13 +18,5 @@ and provides no remote retrieval.
 - Peer-implementation compatibility tests. Conformance tests use the C2PA and cited
   RFC requirements directly.
 
-Open specification questions are listed in [open-questions.md](open-questions.md).
-CPU and memory measurements live in the CodSpeed suite described in
-[benchmarks.md](benchmarks.md).
-
-## Release checks
-
-The release workflow uses the organization build sequence: `uv build`, archive
-presence checks and `twine check`. It then generates and attests the SBOM and build
-provenance. Publishing remains gated on a GitHub Release. The maintainer steps are in
-[releasing.md](releasing.md).
+Open specification questions are in [open-questions.md](open-questions.md); CPU and
+memory measurements are in the CodSpeed suite described in [benchmarks.md](benchmarks.md).

@@ -1,10 +1,7 @@
 # Code of Conduct
 
-This project adopts the [Contributor Covenant](https://www.contributor-covenant.org/),
-version 2.1.
-
-The full text is at
-<https://www.contributor-covenant.org/version/2/1/code_of_conduct/>.
+This project adopts the
+[Contributor Covenant, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/).
 
 ## Scope
 
@@ -13,6 +10,6 @@ correspondence — and in public spaces when an individual is representing the p
 
 ## Reporting
 
-Report unacceptable behaviour to `conduct@duale.ai`. Reports are handled
-confidentially. For security vulnerabilities use the process in
-[SECURITY.md](SECURITY.md) instead; this address is not monitored for those.
+Report unacceptable behaviour to `conduct@duale.ai`. We handle reports confidentially.
+For a security vulnerability, use [SECURITY.md](SECURITY.md) instead; we do not watch
+this address for those.

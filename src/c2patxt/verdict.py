@@ -1,23 +1,19 @@
 """
 The result model: :class:`Provenance` and :class:`Verdict`.
 
-Four states, not four booleans. The design constraint that forces this is our own
-output: the signing credential is self-signed, so a correct, intact, honestly-signed
-mark yields ``signingCredential.untrusted``. C2PA 14.3.5 defines a *Valid* manifest
-without requiring ``signingCredential.trusted`` -- 14.3.6 adds it for *Trusted* -- so
-"the signature verifies but the signer is not corroborated" is a first-class outcome
-and not a failure. Model it as a boolean and every verification of our own output
-reads as forged.
+Four states, not a boolean. Our own credential is self-signed, so a correct mark
+yields ``signingCredential.untrusted``. C2PA 14.3.5 defines a *Valid* manifest without
+requiring ``signingCredential.trusted``; 14.3.6 adds it for *Trusted*. "The signature
+verifies but the signer is not corroborated" is therefore an outcome, not a failure.
+As a boolean, every verification of our own output would read as forged.
 
-Absence is folded in as a peer state rather than kept as a separate ``marked`` flag.
-Unmarked text rendered as "FAKE" is the most damaging collapse available, and a
-separate flag is the one an integrator forgets. RFC 8601 made the same call for mail
-authentication: ``none`` is a peer of ``pass`` and ``fail``, not a modifier on them.
+Absence is a state of its own, not a separate ``marked`` flag: an integrator would
+forget the flag and render unmarked text as "fake".
 
-There is no fifth state. Package-owned verification performs no network or ambient
-configuration lookup. It is a pure function of ``(text, context)`` when the caller
-supplies ``VerifyContext.now`` and a deterministic evaluator; the default reads the
-clock, and caller-owned evaluators can use their own state.
+There is no fifth state for "could not check". Verification makes no network call and
+reads no ambient configuration. With ``VerifyContext.now`` set and a deterministic
+evaluator, it is a pure function of ``(text, context)``; otherwise it reads the clock,
+and a caller's evaluator may keep its own state.
 """
 
 from __future__ import annotations
@@ -48,50 +44,53 @@ class Provenance(str, enum.Enum):
     """No Content Credential is present.
 
     This is NOT a negative finding about the text. It is the absence of a finding.
-    Most text ever written is unmarked, and absence of a mark proves nothing about
-    origin -- the DKIM lesson. Never render this as "fake", "altered" or "failed".
+    Most text is unmarked, and absence of a mark proves nothing about origin. Never
+    render this as "fake", "altered" or "failed".
     """
 
     INVALID = "invalid"
     """A Content Credential is present and failed validation.
 
-    A mark is present and this package will not stand behind it. ``codes()`` is the
-    authority on which of these happened; the families are given so a reader knows what
-    kind of thing to expect, not so they can be matched on.
+    ``codes()`` says which check failed. The families below tell a reader what to
+    expect; do not match on them.
 
     THE CARRIER
-        The wrapper itself is damaged, or more than one located wrapper matches the
-        signed exclusions.
+        The wrapper is damaged, or more than one located wrapper matches the signed
+        exclusions.
 
     THE MANIFEST STRUCTURE
-        The claim will not parse, is duplicated, or links an assertion that is absent,
-        outside this manifest, or whose hashed URI does not resolve or does not match.
+        The claim will not parse or is duplicated; it links an assertion that is
+        absent, outside this manifest, or does not match its hash; or the store holds
+        an assertion the claim does not link.
 
     WHAT THE ASSERTIONS ASSERT
-        ``assertion.action.malformed`` covers an inception action that is not first.
-        Producer-only schema rules are not promoted into generic validator failures.
+        An actions, cloud-data, external-reference or time-stamp assertion breaks its
+        15.10.3.2 rule, or the manifest carries an assertion that the specification
+        requires validating and this package cannot, such as an ingredient
+        (``general.error``).
 
     THE BINDING
-        The hard binding does not match the text, names a range that is not the located
-        wrapper, or there is more than one binding to choose between.
+        The hard binding is missing or unusable, does not match the text, names no
+        located wrapper, or there is more than one binding to choose between.
 
     THE SIGNATURE AND THE CREDENTIAL
-        The claim signature does not verify, a carried certificate is outside its
-        validity window, or the certificate chain fails the 14.5.1.1 profile.
+        The claim signature is missing or does not verify, a carried certificate is
+        outside its validity window, or the certificate chain fails the 14.5.1.1
+        profile.
 
-        Generation uses Ed25519. Validation accepts C2PA 13.2.1's ES256/384/512,
-        PS256/384/512 and Ed25519 set. An algorithm outside that set reports
-        ``algorithm.unsupported``; an allowed algorithm paired with an incompatible key
-        reports ``claimSignature.mismatch``. ``signingCredential.invalid`` stays limited
-        to credential shape and profile failures.
+        Validation accepts C2PA 13.2.1's ES256/384/512, PS256/384/512 and Ed25519; an
+        algorithm outside that set reports ``algorithm.unsupported``. An allowed
+        algorithm with a key of the wrong type reports ``claimSignature.mismatch``, not
+        ``signingCredential.invalid``.
 
     SO INVALID DOES NOT MEAN "TAMPERED". "The text may have been altered after signing"
     is true of the binding case and false of an expired certificate, where nothing was
-    altered and the mark is simply no longer acceptable.
+    altered and the mark is no longer acceptable.
     """
 
     VALID = "valid"
-    """Well-formed, the hard binding matches, and the claim signature verifies.
+    """Well-formed, the hard binding matches, the claim signature verifies, and every
+    carried certificate is inside its validity window (C2PA 14.3.5).
 
     The signer is NOT corroborated against any trust anchor supplied to this call.
     **This is the expected outcome for a self-signed credential and is not an
@@ -102,7 +101,8 @@ class Provenance(str, enum.Enum):
     TRUSTED = "trusted"
     """VALID, and the certificate chain reaches a supplied trust anchor.
 
-    Requires a ``TrustEvaluator``; see :mod:`c2patxt.trust`.
+    Requires ``VerifyContext.anchors_pem`` and a ``TrustEvaluator`` that accepts the
+    chain; see :mod:`c2patxt.trust`.
     """
 
     def __str__(self) -> str:
@@ -131,20 +131,14 @@ _RANK: dict[Provenance, int] = {
 class Verdict:
     """The result of :func:`verify`.
 
-    Deliberately NOT boolean-convertible; see :meth:`__bool__`. There is also no
-    ``.ok``, ``.valid`` or ``.is_valid`` property, because any single boolean
-    accessor becomes the thing integrators reach for and re-creates exactly the
-    collapse this type exists to prevent.
+    NOT boolean-convertible; see :meth:`__bool__`. There is no ``.ok``, ``.valid`` or
+    ``.is_valid`` either: integrators would reach for any single boolean accessor, and
+    it would collapse the four states into two.
 
-    A ``Verdict`` IS freely constructible -- ``Verdict(state=Provenance.TRUSTED)``
-    succeeds -- and that is left deliberately open rather than gated. Python
-    dataclasses are constructible, a caller who wants a stub for their own tests
-    should have one, and sealing the constructor would only push them to
-    ``unittest.mock``, which produces a worse stub that answers every attribute.
-    What IS closed is the mutator: :meth:`_add` is private, so there is no supported
-    way to bolt success codes onto a verdict after the fact. **A Verdict means
-    something only when it was returned by** :func:`verify`; one you built yourself
-    asserts nothing about any text.
+    You can construct one, for example as a stub in your own tests. **A Verdict means
+    something only when** :func:`verify` **returned it**; one you built yourself
+    asserts nothing about any text. The builder methods are private, so no public
+    method adds codes to an existing verdict.
     """
 
     state: Provenance
@@ -159,25 +153,19 @@ class Verdict:
 
     failure: tuple[Status, ...] = ()
     manifest: ManifestStore | None = None
-    """The parsed manifest, present whenever the manifest PARSED -- including when
-    validation then failed, so a caller can inspect what was rejected without bypassing
-    verification to do it.
+    """The parsed manifest, present whenever one manifest parsed and was selected,
+    including when validation then failed, so a caller can inspect what was rejected.
 
-    ``None`` WHEN PARSING AND SELECTION DID NOT YIELD ONE MANIFEST: unmarked text, a
-    corrupt wrapper, or plural wrappers whose signed exclusions do not identify one
-    candidate. It remains present when later validation fails.
-
-    ``verdict.manifest.assertions`` raises ``AttributeError`` on precisely the hostile
-    inputs where a caller most needs their code not to crash, so check for ``None``."""
+    ``None`` for unmarked text, a corrupt wrapper, or several wrappers whose signed
+    exclusions do not select one. Check for ``None``: hostile input is where
+    ``verdict.manifest.assertions`` would raise ``AttributeError``."""
 
     span: Span | None = None
-    """Byte range of the wrapper in the text as stored.
+    """UTF-8 byte range of the wrapper in the text as stored: the selected wrapper, or
+    the first one located when none could be selected.
 
-    ``None`` when unmarked, AND on the corrupt-wrapper path -- a wrapper whose magic
-    matched but whose structure is malformed has no span to report.
-
-    Typed concretely rather than as ``object`` so removing the mark -- the single most
-    common thing to do with it -- needs no cast."""
+    ``None`` for unmarked text, and when no wrapper candidate has an intact header. A
+    wrapper with an intact header and a manifest that does not parse has a span."""
 
     def __bool__(self) -> bool:
         """Always raises. A verdict is not a boolean.
@@ -198,6 +186,9 @@ class Verdict:
         ``VALID`` and ``TRUSTED`` are assurance thresholds. ``UNMARKED`` describes
         absence and ``INVALID`` describes a failed mark, so neither is accepted as a
         threshold or ranked against the other.
+
+        Raises:
+            ValueError: ``minimum`` is not ``VALID`` or ``TRUSTED``.
         """
         if minimum not in (Provenance.VALID, Provenance.TRUSTED):
             msg = "minimum must be Provenance.VALID or Provenance.TRUSTED"
@@ -207,9 +198,12 @@ class Verdict:
     def raise_for_state(self, minimum: Provenance = Provenance.VALID) -> None:
         """Raise unless the verdict reaches ``minimum``.
 
-        Defaults to ``VALID``, not ``TRUSTED``. Defaulting to TRUSTED would raise on
-        our own honestly-signed self-signed output, which is the opposite of the
-        mistake this type exists to prevent.
+        Defaults to ``VALID``: with ``TRUSTED`` as the default, a correct mark made
+        with a self-signed certificate would raise.
+
+        Raises:
+            ValueError: the verdict is below ``minimum``, naming its failure codes, or
+                ``minimum`` is not ``VALID`` or ``TRUSTED``.
         """
         if not self.at_least(minimum):
             codes = ", ".join(str(status.code) for status in self.failure) or "no failure codes"
@@ -219,17 +213,17 @@ class Verdict:
     def _add(self, code: StatusCode, explanation: str | None = None, *, url: str | None = None) -> Verdict:
         """Return a copy with ``code`` filed into its specification bucket.
 
-        Private: this is the verdict BUILDER, and a public mutator on a result type
-        invites a caller to assemble a verdict that verification never produced.
+        Private so that no caller can assemble a verdict that verification never
+        produced.
         """
         return self._add_many((Status(code, url=url, explanation=explanation),))
 
     def _add_many(self, statuses: Iterable[Status]) -> Verdict:
         """File several statuses with one immutable result copy.
 
-        Verification can report one success for every authenticated claim link. Building
-        a new tuple for each link copies the whole prefix each time, so the verifier
-        batches that private construction and freezes the public tuples once.
+        Verification reports one success for every authenticated claim link. A new
+        tuple per link would copy the whole prefix each time, so the verifier files
+        them in one call.
         """
         success = list(self.success)
         informational = list(self.informational)
@@ -253,5 +247,5 @@ class Verdict:
         )
 
     def codes(self) -> tuple[StatusCode, ...]:
-        """Every status code, in bucket order. Convenient for assertions and logs."""
+        """Every status code: success, then informational, then failure."""
         return tuple(status.code for group in (self.success, self.informational, self.failure) for status in group)

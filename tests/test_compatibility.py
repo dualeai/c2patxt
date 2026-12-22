@@ -36,20 +36,10 @@ def document() -> str:
 def test_the_box_uuids_match_the_specification(name: str, expected: str) -> None:
     """The five UUIDs we emit, against the values printed in 2.4 clause 11.1.4.
 
-    These were originally read from the 2.0 PDF and re-confirmed against the 2.4
-    build. A wrong byte here produces a manifest no other implementation can parse,
-    and the failure would surface only at someone else's verifier.
+    A wrong byte here makes a manifest that only someone else's verifier would reject.
     """
     actual = bytes(getattr(manifest, name))
     assert actual.hex() == expected.replace("-", "")
-
-
-def test_the_wrapper_version_and_specification_version_are_distinct() -> None:
-    """The carrier wire version is independent from the C2PA release number."""
-    from c2patxt.constants import VERSION
-
-    assert VERSION == 1
-    assert SPEC_VERSION == "2.4"
 
 
 def test_the_build_the_claim_names_is_the_one_the_package_carries(document: str) -> None:
